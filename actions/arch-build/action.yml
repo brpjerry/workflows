@@ -1,0 +1,88 @@
+name: Arch Linux Package Build
+description: Build Arch Linux packages deterministically inside a clean Arch Linux container.
+
+inputs:
+  pkgbuild-dir:
+    description: Directory containing PKGBUILD and sidecar files.
+    required: false
+    default: 'packaging/arch'
+  output-dir:
+    description: Host directory where built .pkg.tar.zst files and exported artifacts are written.
+    required: false
+    default: 'dist'
+  source-mode:
+    description: Source staging mode (archive, prepare, or git-local).
+    required: false
+    default: 'archive'
+  archive-name:
+    description: Archive filename staged in archive mode (for example, source.tar or source.tar.gz).
+    required: false
+    default: 'source.tar'
+  archive-prefix:
+    description: Top-level directory prefix inside the archive in archive mode.
+    required: false
+    default: 'source'
+  prepare-cmd:
+    description: Shell command executed inside the Arch container in prepare (or git-local) mode.
+    required: false
+    default: ''
+  pkgver:
+    description: Optional pkgver override and .PKGINFO verification target.
+    required: false
+    default: ''
+  pkgrel:
+    description: Optional pkgrel override and .PKGINFO verification target.
+    required: false
+    default: ''
+  tag:
+    description: Optional release tag passed as RELEASE_TAG to prepare-cmd.
+    required: false
+    default: ''
+  aur-depends:
+    description: Optional space- or newline-separated AUR dependencies excluded from makepkg --syncdeps.
+    required: false
+    default: ''
+  makepkg-env:
+    description: Optional newline-separated KEY=VALUE pairs forwarded to makepkg.
+    required: false
+    default: ''
+  export-paths:
+    description: Optional newline-separated container_src:host_rel_dst extra artifacts to copy out of /build.
+    required: false
+    default: ''
+  free-disk-space:
+    description: Remove large preinstalled host toolchains before starting the build container (true or false).
+    required: false
+    default: 'false'
+  image:
+    description: Arch Linux container image reference.
+    required: false
+    default: 'docker.io/library/archlinux:base'
+  allow-debug:
+    description: Allow emitting *-debug-*.pkg.tar.zst packages (true or false).
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Build Arch Linux package
+      shell: bash
+      env:
+        PKGBUILD_DIR: ${{ inputs.pkgbuild-dir }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        SOURCE_MODE: ${{ inputs.source-mode }}
+        ARCHIVE_NAME: ${{ inputs.archive-name }}
+        ARCHIVE_PREFIX: ${{ inputs.archive-prefix }}
+        PREPARE_CMD: ${{ inputs.prepare-cmd }}
+        PKGVER: ${{ inputs.pkgver }}
+        PKGREL: ${{ inputs.pkgrel }}
+        RELEASE_TAG: ${{ inputs.tag }}
+        AUR_DEPENDS: ${{ inputs.aur-depends }}
+        MAKEPKG_ENV: ${{ inputs.makepkg-env }}
+        EXPORT_PATHS: ${{ inputs.export-paths }}
+        FREE_DISK_SPACE: ${{ inputs.free-disk-space }}
+        IMAGE: ${{ inputs.image }}
+        ALLOW_DEBUG: ${{ inputs.allow-debug }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/../../scripts/arch_build.sh"

@@ -1,0 +1,64 @@
+name: Publish GitHub Release
+description: Atomically verify, upload, digest-check, and publish a GitHub Release with unified SHA256SUMS.
+
+inputs:
+  tag:
+    description: Release tag name (must already exist on GitHub and resolve to commit).
+    required: true
+  commit:
+    description: Full 40-character commit SHA that the tag must resolve to.
+    required: true
+  title:
+    description: Release title.
+    required: true
+  files-dir:
+    description: Root directory containing downloaded release artifact files.
+    required: true
+  notes-file:
+    description: Optional path to markdown release notes file.
+    required: false
+    default: ''
+  prerelease:
+    description: Mark the release as a prerelease (true or false).
+    required: false
+    default: 'false'
+  draft-only:
+    description: Leave the release as a verified draft without publishing (true or false).
+    required: false
+    default: 'false'
+  generate-notes:
+    description: Automatically generate release notes when notes-file is empty (true or false).
+    required: false
+    default: 'true'
+  mark-latest:
+    description: Allow GitHub to mark this release as Latest (set false for Arch-only pkgrel rebuilds).
+    required: false
+    default: 'true'
+  allow-debug:
+    description: Allow uploading *-debug-*.pkg.tar.zst packages (true or false).
+    required: false
+    default: 'false'
+  github-token:
+    description: GitHub token with contents:write permission for creating and publishing releases.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Publish GitHub Release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_COMMIT: ${{ inputs.commit }}
+        INPUT_TITLE: ${{ inputs.title }}
+        INPUT_FILES_DIR: ${{ inputs.files-dir }}
+        INPUT_NOTES_FILE: ${{ inputs.notes-file }}
+        INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        INPUT_DRAFT_ONLY: ${{ inputs.draft-only }}
+        INPUT_GENERATE_NOTES: ${{ inputs.generate-notes }}
+        INPUT_MARK_LATEST: ${{ inputs.mark-latest }}
+        INPUT_ALLOW_DEBUG: ${{ inputs.allow-debug }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/../../scripts/publish_release.py"

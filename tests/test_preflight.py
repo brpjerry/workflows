@@ -1,0 +1,404 @@
+"""Unit tests for scripts/preflight.py."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import preflight  # noqa: E402
+
+
+def _init_git_repo(repo_dir: Path) -> str:
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo_dir, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+# Bugs caught: 0, False positives: 0
+class TestTagGrammar(unittest.TestCase):
+    # Bugs caught: 0, False positives: 0
+    def test_normal_release_tags(self) -> None:
+        for tag, ver in (
+            ("v0.1.0", "0.1.0"),
+            ("v1.2.3", "1.2.3"),
+            ("v2", "2"),
+            ("v2026.12.5", "2026.12.5"),
+        ):
+            parsed = preflight.parse_tag(tag)
+            self.assertEqual(parsed.tag, tag)
+            self.assertEqual(parsed.version, ver)
+            self.assertEqual(parsed.pkgver, ver)
+            self.assertEqual(parsed.pkgrel, "1")
+            self.assertFalse(parsed.arch_only)
+            self.assertFalse(parsed.prerelease)
+
+    # Bugs caught: 0, False positives: 0
+    def test_arch_only_rebuild_tags(self) -> None:
+        for tag, ver, rel in (
+            ("v1.2.3-2", "1.2.3", "2"),
+            ("v1.2.3-9", "1.2.3", "9"),
+            ("v1.2.3-10", "1.2.3", "10"),
+            ("v0.4-12", "0.4", "12"),
+        ):
+            parsed = preflight.parse_tag(tag)
+            self.assertEqual(parsed.version, ver)
+            self.assertEqual(parsed.pkgver, ver)
+            self.assertEqual(parsed.pkgrel, rel)
+            self.assertTrue(parsed.arch_only)
+            self.assertFalse(parsed.prerelease)
+
+    # Bugs caught: 0, False positives: 0
+    def test_prerelease_tags(self) -> None:
+        cases = (
+            ("v1.2.3-alpha", "1.2.3-alpha", "1.2.3alpha"),
+            ("v1.2.3-alpha.1", "1.2.3-alpha.1", "1.2.3alpha1"),
+            ("v1.2.3-beta2", "1.2.3-beta2", "1.2.3beta2"),
+            ("v1.2.3-rc.1", "1.2.3-rc.1", "1.2.3rc1"),
+            ("v2.0-rc12", "2.0-rc12", "2.0rc12"),
+        )
+        for tag, version, pkgver in cases:
+            parsed = preflight.parse_tag(tag)
+            self.assertEqual(parsed.version, version)
+            self.assertEqual(parsed.pkgver, pkgver)
+            self.assertEqual(parsed.pkgrel, "1")
+            self.assertFalse(parsed.arch_only)
+            self.assertTrue(parsed.prerelease)
+
+    # Bugs caught: 0, False positives: 0
+    def test_invalid_tags_rejected(self) -> None:
+        invalid_tags = [
+            "",
+            "1.2.3",
+            "v1.2.3-0",
+            "v1.2.3-1",
+            "v1.2.3-02",
+            "v1.2.3+build.1",
+            " v1.2.3",
+            "v1.2.3 ",
+            "v1.2.3\n",
+            "v1.2 3",
+            "v1.2.3-dev.1",
+            "v1.2.3-rc.1-2",
+            "v1.2.3-",
+            "v.1.2.3",
+            "v1.2.3.",
+        ]
+        for bad in invalid_tags:
+            with self.subTest(tag=bad):
+                with self.assertRaises(preflight.PreflightError):
+                    preflight.parse_tag(bad)
+
+
+# Bugs caught: 0, False positives: 0
+class TestManifestParsers(unittest.TestCase):
+    # Bugs caught: 0, False positives: 0
+    def test_cargo_workspace_and_package_and_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_toml = root / "Cargo.toml"
+            ws_toml.write_text(
+                '[workspace.package]\nversion = "1.4.0"\n\n'
+                '[package]\nname = "demo"\nversion = { workspace = true }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(preflight.parse_manifest(ws_toml, "cargo-workspace").version, "1.4.0")
+            self.assertEqual(preflight.parse_manifest(ws_toml, "auto").version, "1.4.0")
+            with self.assertRaises(preflight.PreflightError):
+                preflight.parse_manifest(ws_toml, "cargo-package")
+
+            pkg_dir = root / "pkg"
+            pkg_dir.mkdir()
+            pkg_toml = pkg_dir / "Cargo.toml"
+            pkg_toml.write_text('[package]\nname = "solo"\nversion = "2.1.0"\n', encoding="utf-8")
+            self.assertEqual(preflight.parse_manifest(pkg_toml, "cargo-package").version, "2.1.0")
+            self.assertEqual(preflight.parse_manifest(pkg_toml, "auto").version, "2.1.0")
+
+    # Bugs caught: 0, False positives: 0
+    def test_pyproject_and_pep440_prerelease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pyproj = Path(tmp) / "pyproject.toml"
+            pyproj.write_text('[project]\nname = "demo"\nversion = "1.2.3rc1"\n', encoding="utf-8")
+            parsed = preflight.parse_manifest(pyproj, "auto")
+            self.assertEqual(parsed.resolved_format, "pyproject")
+            self.assertEqual(parsed.version, "1.2.3rc1")
+
+            tag = preflight.parse_tag("v1.2.3-rc.1")
+            preflight.verify_version_against_tag(
+                parsed, tag, check_pkgrel=False, allow_pkgrel_override=False
+            )
+
+    # Bugs caught: 0, False positives: 0
+    def test_pkgbuild_parsing_and_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pb = root / "PKGBUILD"
+            pb.write_text(
+                "pkgname=demo\n"
+                "pkgver='1.2.3' # comment\n"
+                "pkgrel=2\n"
+                "pkgver() {\n"
+                "  pkgver=9.9.9\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            parsed = preflight.parse_manifest(pb, "auto")
+            self.assertEqual(parsed.resolved_format, "pkgbuild")
+            self.assertEqual(parsed.version, "1.2.3")
+            self.assertEqual(parsed.pkgrel, "2")
+            self.assertFalse(parsed.templated)
+
+            pb_tpl = root / "PKGBUILD.in"
+            pb_tpl.write_text("pkgname=demo\npkgver=@VERSION@\npkgrel=@PKGREL@\n", encoding="utf-8")
+            parsed_tpl = preflight.parse_manifest(pb_tpl, "auto")
+            self.assertTrue(parsed_tpl.templated)
+            preflight.verify_version_against_tag(
+                parsed_tpl,
+                preflight.parse_tag("v3.4.5"),
+                check_pkgrel=True,
+                allow_pkgrel_override=False,
+            )
+
+    # Bugs caught: 0, False positives: 0
+    def test_cmake_mv_and_project_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cmake_mv = root / "CMakeLists.txt"
+            cmake_mv.write_text(
+                '# set(MV_VERSION "0.0.0")\n'
+                'set(MV_VERSION "3.2.1")\n'
+                "project(demo VERSION 0.0.1)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(preflight.parse_manifest(cmake_mv, "auto").version, "3.2.1")
+
+            cmake_proj = root / "other_cmake.txt"
+            cmake_proj.write_text(
+                "cmake_minimum_required(VERSION 3.20)\n"
+                "project(\n"
+                "  demo\n"
+                "  # VERSION 0.0.0\n"
+                "  VERSION 4.5.6\n"
+                "  LANGUAGES CXX\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(preflight.parse_manifest(cmake_proj, "cmake-mv").version, "4.5.6")
+
+    # Bugs caught: 0, False positives: 0
+    def test_json_and_plain_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_json = root / "package.json"
+            pkg_json.write_text('{"name": "app", "version": "0.9.1"}\n', encoding="utf-8")
+            self.assertEqual(preflight.parse_manifest(pkg_json, "auto").resolved_format, "package-json")
+            self.assertEqual(preflight.parse_manifest(pkg_json, "auto").version, "0.9.1")
+
+            tauri_json = root / "tauri.conf.json"
+            tauri_json.write_text('{"productName": "app", "version": "0.9.1"}\n', encoding="utf-8")
+            self.assertEqual(preflight.parse_manifest(tauri_json, "auto").resolved_format, "tauri-conf")
+            self.assertEqual(preflight.parse_manifest(tauri_json, "auto").version, "0.9.1")
+
+            plain = root / "VERSION"
+            plain.write_text("\n  0.9.1  \nignored\n", encoding="utf-8")
+            self.assertEqual(preflight.parse_manifest(plain, "auto").resolved_format, "plain")
+            self.assertEqual(preflight.parse_manifest(plain, "plain").version, "0.9.1")
+
+
+# Bugs caught: 0, False positives: 0
+class TestPreflightWorkflow(unittest.TestCase):
+    # Bugs caught: 0, False positives: 0
+    def test_check_sync_multi_file_and_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text('{"version": "1.2.3-rc.1"}\n', encoding="utf-8")
+            (root / "tauri.conf.json").write_text('{"version": "1.2.3-rc.1"}\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "app"\nversion = "1.2.3-rc.1"\n', encoding="utf-8"
+            )
+            (root / "PKGBUILD").write_text("pkgver=1.2.3rc1\npkgrel=1\n", encoding="utf-8")
+
+            rc = preflight.main(
+                [
+                    "--check-sync",
+                    "--repo-root",
+                    str(root),
+                    "--manifest-path",
+                    "package.json",
+                    "--pkgbuild-path",
+                    "PKGBUILD",
+                    "--extra-version-files",
+                    "tauri-conf:tauri.conf.json\ncargo-package:Cargo.toml\n",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            (root / "tauri.conf.json").write_text('{"version": "1.2.4"}\n', encoding="utf-8")
+            rc_bad = preflight.main(
+                [
+                    "--check-sync",
+                    "--repo-root",
+                    str(root),
+                    "--manifest-path",
+                    "package.json",
+                    "--pkgbuild-path",
+                    "PKGBUILD",
+                    "--extra-version-files",
+                    "tauri-conf:tauri.conf.json\n",
+                ]
+            )
+            self.assertEqual(rc_bad, 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_allow_pkgrel_override_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "app"\nversion = "1.5.0"\n', encoding="utf-8"
+            )
+            (root / "PKGBUILD").write_text("pkgver=1.5.0\npkgrel=1\n", encoding="utf-8")
+
+            # Strict mode rejects pkgrel=1 on v1.5.0-2.
+            self.assertEqual(
+                preflight.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--tag",
+                        "v1.5.0-2",
+                        "--manifest-path",
+                        "Cargo.toml",
+                        "--pkgbuild-path",
+                        "PKGBUILD",
+                        "--allow-pkgrel-override",
+                        "false",
+                    ]
+                ),
+                1,
+            )
+
+            # With allow-pkgrel-override=true, pkgrel=1 is allowed on v1.5.0-2.
+            self.assertEqual(
+                preflight.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--tag",
+                        "v1.5.0-2",
+                        "--manifest-path",
+                        "Cargo.toml",
+                        "--pkgbuild-path",
+                        "PKGBUILD",
+                        "--allow-pkgrel-override",
+                        "true",
+                    ]
+                ),
+                0,
+            )
+
+            # Wrong pkgrel=3 is still rejected even when allow-pkgrel-override=true.
+            (root / "PKGBUILD").write_text("pkgver=1.5.0\npkgrel=3\n", encoding="utf-8")
+            self.assertEqual(
+                preflight.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--tag",
+                        "v1.5.0-2",
+                        "--manifest-path",
+                        "Cargo.toml",
+                        "--pkgbuild-path",
+                        "PKGBUILD",
+                        "--allow-pkgrel-override",
+                        "true",
+                    ]
+                ),
+                1,
+            )
+
+    # Bugs caught: 0, False positives: 0
+    def test_notes_and_github_output_emission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit = _init_git_repo(root)
+            (root / "VERSION").write_text("2.0.0\n", encoding="utf-8")
+            (root / "PKGBUILD").write_text("pkgver=2.0.0\npkgrel=1\n", encoding="utf-8")
+            gh_out = root / "github_output.txt"
+
+            # Missing notes fails when require-notes=true.
+            self.assertEqual(
+                preflight.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--tag",
+                        "v2.0.0",
+                        "--manifest-path",
+                        "VERSION",
+                        "--pkgbuild-path",
+                        "PKGBUILD",
+                        "--require-notes",
+                        "true",
+                    ]
+                ),
+                1,
+            )
+
+            notes_dir = root / "release-notes"
+            notes_dir.mkdir()
+            (notes_dir / "v2.0.0.md").write_text("## Changes\n- Initial\n", encoding="utf-8")
+
+            rc = preflight.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--tag",
+                    "v2.0.0",
+                    "--manifest-path",
+                    "VERSION",
+                    "--pkgbuild-path",
+                    "PKGBUILD",
+                    "--require-notes",
+                    "true",
+                    "--github-output",
+                    str(gh_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            parsed_out = dict(
+                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(
+                parsed_out,
+                {
+                    "tag": "v2.0.0",
+                    "commit": commit,
+                    "version": "2.0.0",
+                    "pkgver": "2.0.0",
+                    "pkgrel": "1",
+                    "arch-only": "false",
+                    "prerelease": "false",
+                    "notes-file": "release-notes/v2.0.0.md",
+                },
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

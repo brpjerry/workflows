@@ -1,0 +1,68 @@
+name: Arch Linux Package Check
+description: Install and verify built Arch Linux packages inside a fresh Arch Linux container.
+
+inputs:
+  packages-dir:
+    description: Host directory containing built .pkg.tar.zst package files.
+    required: false
+    default: 'dist'
+  packages:
+    description: Optional space-separated package basenames or globs inside packages-dir (empty selects all *.pkg.tar.zst).
+    required: false
+    default: ''
+  check-script:
+    description: Optional check script executed as unprivileged tester from /tmp if present (pass 'none' to skip).
+    required: false
+    default: 'packaging/arch/check.sh'
+  check-files-dir:
+    description: Optional host directory mounted read-only at /repo inside the check container (empty by default).
+    required: false
+    default: ''
+  assume-installed:
+    description: Optional newline-separated pkg=ver entries passed to pacman -U --assume-installed (also auto-reads packaging/arch/aur-depends if present).
+    required: false
+    default: ''
+  pre-install-packages:
+    description: Optional space-separated Arch repo packages installed before pacman -U for mocked/special checks.
+    required: false
+    default: ''
+  namcap-ignore:
+    description: Optional path to a file of extended regexes matching ignored namcap lines.
+    required: false
+    default: 'packaging/arch/namcap-ignore.txt'
+  run-namcap:
+    description: Run namcap on built packages after pacman -U (true or false).
+    required: false
+    default: 'true'
+  check-license:
+    description: Verify .PKGINFO license field is valid and non-empty (true or false).
+    required: false
+    default: 'true'
+  check-source-revision:
+    description: Verify /usr/share/doc/<pkgname>/source-revision contains a 40-char commit SHA (true or false).
+    required: false
+    default: 'false'
+  image:
+    description: Arch Linux container image reference.
+    required: false
+    default: 'docker.io/library/archlinux:base'
+
+runs:
+  using: composite
+  steps:
+    - name: Check Arch Linux package
+      shell: bash
+      env:
+        PACKAGES_DIR: ${{ inputs.packages-dir }}
+        PACKAGES: ${{ inputs.packages }}
+        CHECK_SCRIPT: ${{ inputs.check-script }}
+        CHECK_FILES_DIR: ${{ inputs.check-files-dir }}
+        ASSUME_INSTALLED: ${{ inputs.assume-installed }}
+        PRE_INSTALL_PACKAGES: ${{ inputs.pre-install-packages }}
+        NAMCAP_IGNORE: ${{ inputs.namcap-ignore }}
+        RUN_NAMCAP: ${{ inputs.run-namcap }}
+        CHECK_LICENSE: ${{ inputs.check-license }}
+        CHECK_SOURCE_REVISION: ${{ inputs.check-source-revision }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/../../scripts/arch_check.sh"

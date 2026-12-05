@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+fail() {
+  echo "container-build: ERROR: $*" >&2
+  exit 1
+}
+
+base_pkgs=(base-devel git)
+if [[ -n "${PREPARE_CMD:-}" ]]; then
+  base_pkgs+=(python)
+fi
+
+echo "container-build: updating Arch container and installing ${base_pkgs[*]}"
+pacman -Syu --noconfirm --needed "${base_pkgs[@]}"
+
+if ! id -u builder >/dev/null 2>&1; then
+  useradd --create-home builder
+fi
+printf 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman\n' > /etc/sudoers.d/builder
+chmod 0440 /etc/sudoers.d/builder
+
+git config --global --add safe.directory '*'
+runuser -u builder -- git config --global --add safe.directory '*'
+
+mkdir -p /build
+if [[ -d /staging ]]; then
+  cp -a /staging/. /build/
+fi
+chown -R builder:builder /build
+
+makepkg_env_args=(
+  "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+  "MAKEFLAGS=-j$(nproc)"
+)
+if [[ -s /config/makepkg.env ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && makepkg_env_args+=("$line")
+  done < /config/makepkg.env
+fi
+
+if [[ -n "${PREPARE_CMD:-}" ]]; then
+  prepare_env_args=("${makepkg_env_args[@]}")
+  [[ -n "${SOURCE_REVISION:-}" ]] && prepare_env_args+=("SOURCE_REVISION=${SOURCE_REVISION}")
+  [[ -n "${RELEASE_TAG:-}" ]] && prepare_env_args+=("RELEASE_TAG=${RELEASE_TAG}")
+  [[ -n "${PKGREL:-}" ]] && prepare_env_args+=("PKGBUILD_PKGREL=${PKGREL}")
+  [[ -n "${PKGVER:-}" ]] && prepare_env_args+=("PKGBUILD_PKGVER=${PKGVER}")
+
+  echo "container-build: running prepare-cmd inside container"
+  (
+    cd /repo
+    runuser -u builder -- env "${prepare_env_args[@]}" bash -euo pipefail -c "$PREPARE_CMD"
+  )
+fi
+
+[[ -f /build/PKGBUILD ]] || fail "/build/PKGBUILD does not exist after staging/prepare"
+
+# Collect AUR dependencies from config and any prepared aur-depends file.
+declare -A aur_dep_set=()
+load_aur_dep_file() {
+  local f="$1"
+  local line token bare
+  local -a tokens=()
+  [[ -f "$f" ]] || return 0
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    read -r -a tokens <<< "$line"
+    for token in "${tokens[@]}"; do
+      bare="${token%%[<>=]*}"
+      [[ -n "$bare" ]] && aur_dep_set["$bare"]=1
+    done
+  done < "$f"
+}
+
+load_aur_dep_file /config/aur-depends.txt
+load_aur_dep_file /build/aur-depends
+if [[ -n "${PKGBUILD_DIR:-}" && -f "/repo/${PKGBUILD_DIR}/aur-depends" ]]; then
+  load_aur_dep_file "/repo/${PKGBUILD_DIR}/aur-depends"
+fi
+
+if [[ "${#aur_dep_set[@]}" -gt 0 ]]; then
+  echo "container-build: resolving repo dependencies excluding AUR deps: ${!aur_dep_set[*]}"
+  srcinfo="$(runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && makepkg --printsrcinfo')"
+  arch_name="$(uname -m)"
+
+  declare -A local_provides=()
+  declare -A seen_deps=()
+  install_deps=()
+
+  while IFS= read -r line; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "$trimmed" in
+      "pkgname = "*)
+        val="${trimmed#pkgname = }"
+        local_provides["${val%%[<>=]*}"]=1
+        ;;
+      "provides = "*|"provides_${arch_name} = "*)
+        val="${trimmed#*= }"
+        local_provides["${val%%[<>=]*}"]=1
+        ;;
+    esac
+  done <<< "$srcinfo"
+
+  while IFS= read -r line; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    val=""
+    case "$trimmed" in
+      "depends = "*|"makedepends = "*|"checkdepends = "*)
+        val="${trimmed#*= }"
+        ;;
+      "depends_${arch_name} = "*|"makedepends_${arch_name} = "*|"checkdepends_${arch_name} = "*)
+        val="${trimmed#*= }"
+        ;;
+    esac
+    [[ -n "$val" ]] || continue
+    bare="${val%%[<>=]*}"
+    [[ -n "${aur_dep_set[$bare]+x}" ]] && continue
+    [[ -n "${local_provides[$bare]+x}" ]] && continue
+    if [[ -z "${seen_deps[$val]+x}" ]]; then
+      seen_deps["$val"]=1
+      install_deps+=("$val")
+    fi
+  done <<< "$srcinfo"
+
+  if [[ "${#install_deps[@]}" -gt 0 ]]; then
+    echo "container-build: installing repo build/runtime deps: ${install_deps[*]}"
+    pacman -S --noconfirm --needed --asdeps "${install_deps[@]}"
+  fi
+
+  echo "container-build: running makepkg --noconfirm --nodeps"
+  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && makepkg --noconfirm --nodeps'
+else
+  echo "container-build: running makepkg --syncdeps --noconfirm"
+  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && makepkg --syncdeps --noconfirm'
+fi
+
+shopt -s nullglob
+built_pkgs=(/build/*.pkg.tar.zst)
+shopt -u nullglob
+
+if [[ "${#built_pkgs[@]}" -eq 0 ]]; then
+  fail "makepkg produced zero *.pkg.tar.zst packages"
+fi
+
+for pkg in "${built_pkgs[@]}"; do
+  base="$(basename "$pkg")"
+  if [[ "${ALLOW_DEBUG:-false}" != "true" && "$base" == *-debug-*.pkg.tar.zst ]]; then
+    fail "Refusing debug package '${base}' (add options=(!debug) to PKGBUILD or pass allow-debug=true)"
+  fi
+
+  actual_ver="$(bsdtar -xOf "$pkg" .PKGINFO | awk -F' = ' '$1 == "pkgver" { print $2; exit }')"
+  if [[ -z "$actual_ver" ]]; then
+    fail "Could not read pkgver from .PKGINFO of ${base}"
+  fi
+
+  if [[ -n "${PKGVER:-}" && -n "${PKGREL:-}" ]]; then
+    expected_ver="${PKGVER}-${PKGREL}"
+    if [[ "$actual_ver" != "$expected_ver" ]]; then
+      fail "${base}: .PKGINFO pkgver '${actual_ver}' != expected '${expected_ver}'"
+    fi
+  elif [[ -n "${PKGVER:-}" ]]; then
+    if [[ "$actual_ver" != "${PKGVER}-"* ]]; then
+      fail "${base}: .PKGINFO pkgver '${actual_ver}' does not match expected pkgver '${PKGVER}'"
+    fi
+  elif [[ -n "${PKGREL:-}" ]]; then
+    if [[ "$actual_ver" != *"-${PKGREL}" ]]; then
+      fail "${base}: .PKGINFO pkgver '${actual_ver}' does not match expected pkgrel '${PKGREL}'"
+    fi
+  fi
+
+  cp "$pkg" "/output/${base}"
+  chmod 0644 "/output/${base}"
+  if [[ "${CHOWN_OUTPUT:-false}" == "true" ]]; then
+    chown "${HOST_UID}:${HOST_GID}" "/output/${base}"
+  fi
+  echo "container-build: exported ${base} (pkgver=${actual_ver})"
+done
+
+if [[ -s /config/export-paths.txt ]]; then
+  while IFS=: read -r src dst; do
+    [[ -n "$src" ]] || continue
+    if [[ "$src" == /* ]]; then
+      src_path="$src"
+    else
+      src_path="/build/${src}"
+    fi
+    [[ -e "$src_path" ]] || fail "export-paths source not found: ${src_path}"
+    dst_path="/output/${dst}"
+    mkdir -p "$(dirname "$dst_path")"
+    cp -a "$src_path" "$dst_path"
+    if [[ "${CHOWN_OUTPUT:-false}" == "true" ]]; then
+      chown -R "${HOST_UID}:${HOST_GID}" "$dst_path"
+    fi
+    echo "container-build: exported extra path ${src} -> ${dst}"
+  done < /config/export-paths.txt
+fi
