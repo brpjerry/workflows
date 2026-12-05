@@ -174,6 +174,48 @@ class TestManifestParsers(unittest.TestCase):
                 allow_pkgrel_override=False,
             )
 
+            # Concatenated shell literals must be rejected instead of taking only the quoted prefix.
+            pb_concat = root / "PKGBUILD.concat"
+            pb_concat.write_text("pkgname=demo\npkgver='1.2.3'.4\npkgrel=1\n", encoding="utf-8")
+            with self.assertRaises(preflight.PreflightError):
+                preflight.parse_manifest(pb_concat, "pkgbuild")
+
+            # Unspaced '#' inside an unquoted value is literal in bash, not a comment.
+            pb_hash = root / "PKGBUILD.hash"
+            pb_hash.write_text("pkgname=demo\npkgver=1.2.3#notcomment\npkgrel=1\n", encoding="utf-8")
+            self.assertEqual(preflight.parse_manifest(pb_hash, "pkgbuild").version, "1.2.3#notcomment")
+
+    # Bugs caught: 0, False positives: 0
+    def test_pkgbuild_missing_pkgrel_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pb = Path(tmp) / "PKGBUILD"
+            pb.write_text("pkgname=demo\npkgver=1.2.3\n", encoding="utf-8")
+            parsed = preflight.parse_manifest(pb, "pkgbuild")
+            with self.assertRaisesRegex(preflight.PreflightError, "missing top-level pkgrel"):
+                preflight.verify_version_against_tag(
+                    parsed,
+                    preflight.parse_tag("v1.2.3"),
+                    check_pkgrel=True,
+                    allow_pkgrel_override=False,
+                )
+
+    # Bugs caught: 0, False positives: 0
+    def test_cmake_bracket_comments_and_case_sensitive_mv_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmake = Path(tmp) / "CMakeLists.txt"
+            cmake.write_text(
+                "#[[ old multiline comment\n"
+                'set(MV_VERSION "0.0.1")\n'
+                "]]\n"
+                "#[=[\n"
+                'set(MV_VERSION "0.0.2")\n'
+                "]=]\n"
+                'set(mv_version "0.0.3")\n'
+                'SET(MV_VERSION "5.6.7")\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(preflight.parse_manifest(cmake, "auto").version, "5.6.7")
+
     # Bugs caught: 0, False positives: 0
     def test_cmake_mv_and_project_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,6 +305,39 @@ class TestPreflightWorkflow(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_bad, 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_check_sync_pyproject_pep440_with_pkgbuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for py_ver, pb_ver, expected_rc in (
+                ("1.2.3a1", "1.2.3alpha1", 0),
+                ("1.2.3b2", "1.2.3beta2", 0),
+                ("1.2.3a0", "1.2.3alpha", 0),
+                ("1.2.3rc1", "1.2.3rc1", 0),
+                ("1.2.3a1", "1.2.3alpha2", 1),
+            ):
+                with self.subTest(py_ver=py_ver, pb_ver=pb_ver):
+                    (root / "pyproject.toml").write_text(
+                        f'[project]\nname = "demo"\nversion = "{py_ver}"\n',
+                        encoding="utf-8",
+                    )
+                    (root / "PKGBUILD").write_text(
+                        f"pkgver={pb_ver}\npkgrel=1\n",
+                        encoding="utf-8",
+                    )
+                    rc = preflight.main(
+                        [
+                            "--check-sync",
+                            "--repo-root",
+                            str(root),
+                            "--manifest-path",
+                            "pyproject.toml",
+                            "--pkgbuild-path",
+                            "PKGBUILD",
+                        ]
+                    )
+                    self.assertEqual(rc, expected_rc)
 
     # Bugs caught: 0, False positives: 0
     def test_allow_pkgrel_override_behavior(self) -> None:

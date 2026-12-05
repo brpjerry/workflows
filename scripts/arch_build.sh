@@ -102,16 +102,16 @@ if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
   fail "Unexpected git HEAD commit SHA: '${COMMIT}'"
 fi
 
-DIRTY_STATUS="$(git -C "$REPO_ROOT" status --porcelain)"
+DIRTY_STATUS="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=normal --ignore-submodules=none)"
 if [[ -n "$DIRTY_STATUS" ]]; then
   echo "arch-build: ERROR: working tree is dirty; commit or clean changes before building:" >&2
   printf '%s\n' "$DIRTY_STATUS" >&2
   exit 1
 fi
 
-SOURCE_DATE_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct HEAD)"
+SOURCE_DATE_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct "$COMMIT")"
 if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
-  fail "Could not determine SOURCE_DATE_EPOCH from HEAD"
+  fail "Could not determine SOURCE_DATE_EPOCH from ${COMMIT}"
 fi
 
 WORK_ROOT="$(mktemp -d)"
@@ -123,6 +123,8 @@ trap cleanup EXIT
 if [[ -n "$STAGING_DIR_ARG" ]]; then
   mkdir -p "$STAGING_DIR_ARG"
   STAGING_DIR="$(cd "$STAGING_DIR_ARG" && pwd)"
+  first_entry="$(find "$STAGING_DIR" -mindepth 1 -maxdepth 1 -printf x -quit)"
+  [[ -z "$first_entry" ]] || fail "Staging directory must be empty: ${STAGING_DIR}"
 else
   STAGING_DIR="${WORK_ROOT}/staging"
   mkdir -p "$STAGING_DIR"
@@ -135,25 +137,29 @@ stage_pkgbuild_files() {
   local src_dir="$1"
   local dst_dir="$2"
   local skip_archive="$3"
+  local repo_real src_real prefix entry meta mode base
 
   [[ -d "$src_dir" ]] || fail "PKGBUILD directory not found: ${src_dir}"
-  [[ -f "${src_dir}/PKGBUILD" ]] || fail "PKGBUILD not found: ${src_dir}/PKGBUILD"
+  repo_real="$(cd "$REPO_ROOT" && pwd -P)"
+  src_real="$(realpath -m -- "$src_dir")"
+  [[ "$src_real" == "$repo_real" || "$src_real" == "$repo_real/"* ]] || fail "PKGBUILD directory escapes repository: ${src_dir}"
 
-  cp "${src_dir}/PKGBUILD" "${dst_dir}/PKGBUILD"
-
-  local entry base
-  shopt -s nullglob
-  for entry in "${src_dir}"/*; do
-    [[ -f "$entry" ]] || continue
-    base="$(basename "$entry")"
+  prefix="$(git -C "$src_real" rev-parse --show-prefix)"
+  git -C "$REPO_ROOT" ls-tree -z "${COMMIT}:${prefix%/}" > "${WORK_ROOT}/recipe-tree" || fail "Could not read committed recipe tree for ${src_dir}"
+  while IFS= read -r -d '' entry; do
+    meta="${entry%%$'\t'*}"
+    base="${entry#*$'\t'}"
+    mode="${meta%% *}"
+    [[ "$mode" == 100644 || "$mode" == 100755 ]] || continue
     case "$base" in
-      PKGBUILD|"$skip_archive"|*.sh|*.py|namcap-ignore.txt|*.md|README*)
+      .*|"$skip_archive"|*.sh|*.py|namcap-ignore.txt|*.md|README*|*.pkg.tar.zst)
         continue
         ;;
     esac
-    cp "$entry" "${dst_dir}/${base}"
-  done
-  shopt -u nullglob
+    git -C "$REPO_ROOT" cat-file blob "${meta##* }" > "${dst_dir}/${base}"
+    chmod "${mode#100}" "${dst_dir}/${base}"
+  done < "${WORK_ROOT}/recipe-tree"
+  [[ -f "${dst_dir}/PKGBUILD" ]] || fail "Expected a committed regular PKGBUILD in ${src_dir}"
 }
 
 stamp_pkgbuild_versions() {
@@ -211,19 +217,15 @@ replace_first_skip_sha256() {
         in_sums = 1
       }
 
-      if (in_sums && !replaced && $0 !~ /^[ \t]*#/) {
-        if (sub(sq "SKIP" sq, sq sha sq)) {
-          replaced = 1
-        } else if (sub(/"SKIP"/, sq sha sq)) {
-          replaced = 1
-        } else if (match($0, /(^|[(\t ])SKIP([)\t ]|$)/)) {
-          pre = substr($0, 1, RSTART - 1)
-          seg = substr($0, RSTART, RLENGTH)
-          post = substr($0, RSTART + RLENGTH)
-          sub(/SKIP/, sq sha sq, seg)
-          $0 = pre seg post
-          replaced = 1
-        }
+      entries = code
+      sub(/\).*/, ")", entries)
+      if (in_sums && !replaced && match(entries, /(^|[(\t ])(SKIP|"SKIP"|\047SKIP\047)([)\t ]|$)/)) {
+        pre = substr($0, 1, RSTART - 1)
+        token = substr($0, RSTART, RLENGTH)
+        post = substr($0, RSTART + RLENGTH)
+        sub(/["\047]?SKIP["\047]?/, sq sha sq, token)
+        $0 = pre token post
+        replaced = 1
       }
 
       if (in_sums && code ~ /\)/) {
@@ -268,7 +270,7 @@ build_deterministic_archive() {
   printf '%s\n' "$COMMIT" > "${rev_dir}/${clean_prefix}/.source-revision"
   chmod 0644 "${rev_dir}/${clean_prefix}/.source-revision"
 
-  git -C "$REPO_ROOT" archive --format=tar --prefix="${clean_prefix}/" HEAD > "$raw_tar"
+  git -C "$REPO_ROOT" archive --format=tar --prefix="${clean_prefix}/" "$COMMIT" > "$raw_tar"
   tar \
     --append \
     --file="$raw_tar" \
@@ -299,7 +301,7 @@ write_aur_depends_config() {
   local line token bare
   local -a tokens=()
   if [[ -n "$AUR_DEPENDS" ]]; then
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
       line="${line%%#*}"
       read -r -a tokens <<< "$line"
       for token in "${tokens[@]}"; do
@@ -307,18 +309,6 @@ write_aur_depends_config() {
         [[ -n "$bare" ]] && printf '%s\n' "$bare" >> "$out_file"
       done
     done <<< "$AUR_DEPENDS"
-  fi
-
-  local aur_file="${REPO_ROOT}/${PKGBUILD_DIR}/aur-depends"
-  if [[ -f "$aur_file" ]]; then
-    while IFS= read -r line; do
-      line="${line%%#*}"
-      read -r -a tokens <<< "$line"
-      for token in "${tokens[@]}"; do
-        bare="${token%%[<>=]*}"
-        [[ -n "$bare" ]] && printf '%s\n' "$bare" >> "$out_file"
-      done
-    done < "$aur_file"
   fi
 
   if [[ -s "$out_file" ]]; then
@@ -408,7 +398,8 @@ case "$SOURCE_MODE" in
       REPO_MOUNT_DIR="${STAGING_DIR}/repo"
     fi
     mkdir -p "$REPO_MOUNT_DIR"
-    git -C "$REPO_ROOT" archive --format=tar HEAD | tar -xf - -C "$REPO_MOUNT_DIR"
+    git -C "$REPO_ROOT" archive --format=tar "$COMMIT" | tar -xf - -C "$REPO_MOUNT_DIR"
+    rm -f -- "${REPO_MOUNT_DIR}/.source-revision"
     printf '%s\n' "$COMMIT" > "${REPO_MOUNT_DIR}/.source-revision"
     chmod -R a+rX "$REPO_MOUNT_DIR"
     echo "arch-build: exported clean repo tree for prepare-cmd commit=${COMMIT:0:12}"
@@ -417,7 +408,6 @@ case "$SOURCE_MODE" in
     REPO_MOUNT_DIR="${WORK_ROOT}/repo"
     if [[ "$SNAPSHOT_ONLY" == "true" ]]; then
       REPO_MOUNT_DIR="${STAGING_DIR}/repo"
-      rm -rf "$REPO_MOUNT_DIR"
     fi
     git clone --no-local --quiet "$REPO_ROOT" "$REPO_MOUNT_DIR"
     git -C "$REPO_MOUNT_DIR" remote remove origin
@@ -436,6 +426,11 @@ if [[ "$SNAPSHOT_ONLY" == "true" ]]; then
   echo "arch-build: --snapshot-only complete (${STAGING_DIR})"
   exit 0
 fi
+
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
+first_output="$(find "$OUTPUT_ABS" -mindepth 1 -maxdepth 1 -printf x -quit)"
+[[ -z "$first_output" ]] || fail "Use an empty output directory for each build: ${OUTPUT_ABS}"
 
 if [[ -z "$CONTAINER_ENGINE" ]]; then
   if command -v docker >/dev/null 2>&1; then
@@ -462,9 +457,6 @@ if [[ "$FREE_DISK_SPACE" == "true" ]]; then
     rm -rf "${free_targets[@]}"
   fi
 fi
-
-mkdir -p "$OUTPUT_DIR"
-OUTPUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
 
 CHOWN_OUTPUT="false"
 if [[ "$CONTAINER_ENGINE" == "docker" ]]; then

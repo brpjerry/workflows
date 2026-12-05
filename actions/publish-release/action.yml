@@ -1,5 +1,5 @@
 name: Publish GitHub Release
-description: Atomically verify, upload, digest-check, and publish a GitHub Release with unified SHA256SUMS.
+description: Upload assets to a draft, verify their digests, and publish a GitHub Release with unified SHA256SUMS.
 
 inputs:
   tag:

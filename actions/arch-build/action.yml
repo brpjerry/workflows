@@ -1,5 +1,5 @@
 name: Arch Linux Package Build
-description: Build Arch Linux packages deterministically inside a clean Arch Linux container.
+description: Build Arch Linux packages inside a clean Arch Linux container.
 
 inputs:
   pkgbuild-dir:
@@ -7,7 +7,7 @@ inputs:
     required: false
     default: 'packaging/arch'
   output-dir:
-    description: Host directory where built .pkg.tar.zst files and exported artifacts are written.
+    description: Empty host directory for this build's .pkg.tar.zst files and exported artifacts.
     required: false
     default: 'dist'
   source-mode:

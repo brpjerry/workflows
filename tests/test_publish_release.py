@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ class FakeGitHub:
         drop_asset_name: str | None = None,
         extra_remote_asset: dict[str, Any] | None = None,
         create_visibility_delay: int = 0,
+        move_tag_on_upload_to: str | None = None,
     ) -> None:
         self.repo = repo
         self.tag_ref = tag_ref or {"object": {"type": "commit", "sha": SAMPLE_COMMIT}}
@@ -42,6 +44,7 @@ class FakeGitHub:
         self.drop_asset_name = drop_asset_name
         self.extra_remote_asset = extra_remote_asset
         self.create_visibility_delay = create_visibility_delay
+        self.move_tag_on_upload_to = move_tag_on_upload_to
         self._pending_delay = 0
         self._next_id = 100
         self.calls: list[list[str]] = []
@@ -113,6 +116,8 @@ class FakeGitHub:
             if self.extra_remote_asset is not None:
                 assets_by_name[self.extra_remote_asset["name"]] = self.extra_remote_asset
             rel["assets"] = list(assets_by_name.values())
+            if self.move_tag_on_upload_to is not None:
+                self.tag_ref = {"object": {"type": "commit", "sha": self.move_tag_on_upload_to}}
             return ""
 
         if args[:2] == ["release", "edit"]:
@@ -122,7 +127,15 @@ class FakeGitHub:
                 rel["draft"] = False
             if "--latest=false" in args:
                 rel["make_latest"] = "false"
-            return rel["html_url"]
+            if "--title" in args:
+                rel["name"] = args[args.index("--title") + 1]
+            if "--prerelease=true" in args:
+                rel["prerelease"] = True
+            elif "--prerelease=false" in args:
+                rel["prerelease"] = False
+            if "--notes-file" in args:
+                rel["body"] = Path(args[args.index("--notes-file") + 1]).read_text(encoding="utf-8")
+            return rel.get("html_url", f"https://github.com/{self.repo}/releases/tag/{tag}")
 
         raise AssertionError(f"Unexpected gh command: {args}")
 
@@ -170,6 +183,14 @@ class TestPublishRelease(unittest.TestCase):
             self.assertTrue(lines[0].endswith("  demo-1.0.0-1-x86_64.pkg.tar.zst"))
             self.assertTrue(lines[1].endswith("  demo-linux-x64.tar.gz"))
             self.assertEqual(lines[2], f"# commit: {SAMPLE_COMMIT}")
+
+            # Verify every SHA256SUMS hash equals the actual uploaded bytes.
+            for line in lines[:2]:
+                digest_hex, asset_name = line.split("  ", 1)
+                self.assertEqual(
+                    digest_hex,
+                    hashlib.sha256(fake.uploaded_contents[asset_name]).hexdigest(),
+                )
 
             create_call = next(c for c in fake.calls if c[:2] == ["release", "create"])
             self.assertIn("--verify-tag", create_call)
@@ -469,6 +490,150 @@ class TestPublishRelease(unittest.TestCase):
             edit_call = next(c for c in fake_pub.calls if c[:2] == ["release", "edit"])
             self.assertIn("--draft=false", edit_call)
             self.assertIn("--latest=false", edit_call)
+
+    # Bugs caught: 0, False positives: 0
+    def test_empty_files_dir_cli_rejected(self) -> None:
+        rc = pr.main(
+            [
+                "--repo",
+                "brpjerry/demo",
+                "--tag",
+                "v1.0.0",
+                "--commit",
+                SAMPLE_COMMIT,
+                "--title",
+                "demo v1.0.0",
+                "--files-dir",
+                "   ",
+            ]
+        )
+        self.assertEqual(rc, 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_out_of_tree_symlink_refused_and_in_tree_symlink_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "secret.txt"
+            secret.write_bytes(b"private-token")
+
+            files_dir = root / "artifacts"
+            files_dir.mkdir()
+            os.symlink(secret, files_dir / "leak.tar.gz")
+            with self.assertRaisesRegex(pr.PublishError, "outside files-dir"):
+                pr.collect_release_files(files_dir, allow_debug=False)
+
+            (files_dir / "leak.tar.gz").unlink()
+            real_sub = files_dir / "sub"
+            real_sub.mkdir()
+            target = real_sub / "pkg.tar.zst"
+            target.write_bytes(b"real-bytes")
+            os.symlink(target, files_dir / "alias.tar.zst")
+            collected = pr.collect_release_files(files_dir, allow_debug=False)
+            self.assertEqual([p.name for p in collected], ["alias.tar.zst", "pkg.tar.zst"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_unreadable_subtree_fails_collection(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 does not block root traversal")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"
+            readable = root / "ok"
+            unreadable = root / "blocked"
+            readable.mkdir(parents=True)
+            unreadable.mkdir(parents=True)
+            (readable / "ok.tar.zst").write_bytes(b"ok")
+            (unreadable / "hidden.tar.zst").write_bytes(b"hidden")
+            unreadable.chmod(0o000)
+            try:
+                with self.assertRaisesRegex(pr.PublishError, "Could not enumerate"):
+                    pr.collect_release_files(root, allow_debug=False)
+            finally:
+                unreadable.chmod(0o755)
+
+    # Bugs caught: 0, False positives: 0
+    def test_resume_draft_updates_metadata_even_on_draft_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files_dir = _make_sample_files(root / "artifacts")
+            notes = root / "rc-notes.md"
+            notes.write_text("Updated RC notes\n", encoding="utf-8")
+
+            existing = {
+                "id": 42,
+                "tag_name": "v1.0.0-rc.1",
+                "target_commitish": SAMPLE_COMMIT,
+                "name": "old title",
+                "prerelease": False,
+                "body": "old body",
+                "draft": True,
+                "assets": [],
+                "html_url": "https://github.com/brpjerry/demo/releases/tag/v1.0.0-rc.1",
+            }
+            fake = FakeGitHub(releases=[existing])
+
+            res = pr.publish_release(
+                pr.PublishConfig(
+                    repo="brpjerry/demo",
+                    tag="v1.0.0-rc.1",
+                    commit=SAMPLE_COMMIT,
+                    title="demo v1.0.0-rc.1",
+                    files_dir=files_dir,
+                    notes_file=notes,
+                    prerelease=True,
+                    draft_only=True,
+                ),
+                gh_runner=fake,
+                sleep_fn=lambda _: None,
+            )
+            self.assertTrue(res["draft"])
+            self.assertEqual(existing["name"], "demo v1.0.0-rc.1")
+            self.assertTrue(existing["prerelease"])
+            self.assertEqual(existing["body"], "Updated RC notes\n")
+
+    # Bugs caught: 0, False positives: 0
+    def test_tag_move_during_upload_aborts_before_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files_dir = _make_sample_files(Path(tmp) / "artifacts")
+            fake = FakeGitHub(move_tag_on_upload_to=OTHER_COMMIT)
+
+            with self.assertRaisesRegex(pr.PublishError, "resolves to"):
+                pr.publish_release(
+                    pr.PublishConfig(
+                        repo="brpjerry/demo",
+                        tag="v1.0.0",
+                        commit=SAMPLE_COMMIT,
+                        title="demo v1.0.0",
+                        files_dir=files_dir,
+                    ),
+                    gh_runner=fake,
+                    sleep_fn=lambda _: None,
+                )
+            self.assertFalse(any(c[:2] == ["release", "edit"] for c in fake.calls))
+            self.assertTrue(fake.releases[0]["draft"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_duplicate_releases_for_same_tag_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files_dir = _make_sample_files(Path(tmp) / "artifacts")
+            fake = FakeGitHub(
+                releases=[
+                    {"id": 1, "tag_name": "v1.0.0", "target_commitish": SAMPLE_COMMIT, "draft": True},
+                    {"id": 2, "tag_name": "v1.0.0", "target_commitish": SAMPLE_COMMIT, "draft": True},
+                ]
+            )
+            with self.assertRaisesRegex(pr.PublishError, "Multiple releases"):
+                pr.publish_release(
+                    pr.PublishConfig(
+                        repo="brpjerry/demo",
+                        tag="v1.0.0",
+                        commit=SAMPLE_COMMIT,
+                        title="demo v1.0.0",
+                        files_dir=files_dir,
+                    ),
+                    gh_runner=fake,
+                    sleep_fn=lambda _: None,
+                )
+            self.assertFalse(any(c[:2] == ["release", "upload"] for c in fake.calls))
 
 
 if __name__ == "__main__":

@@ -196,29 +196,12 @@ def resolve_format(path: Path, fmt: str) -> str:
 
 
 def _unquote_shell_value(raw: str) -> str:
-    text = raw.strip()
-    if not text:
-        return ""
-    if text[0] == "'":
-        end = text.find("'", 1)
-        if end == -1:
-            raise PreflightError(f"Unterminated single-quoted value in PKGBUILD: {raw!r}")
-        return text[1:end]
-    if text[0] == '"':
-        chars: list[str] = []
-        escaped = False
-        for ch in text[1:]:
-            if escaped:
-                chars.append(ch)
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                return "".join(chars)
-            else:
-                chars.append(ch)
-        raise PreflightError(f"Unterminated double-quoted value in PKGBUILD: {raw!r}")
-    return text.split("#", 1)[0].strip()
+    match = re.fullmatch(
+        r"""(?:'([^']*)'|"([^"\\]*)"|([^\s'"\\]*))(?:[ \t]+#.*)?""", raw.strip()
+    )
+    if not match:
+        raise PreflightError(f"Expected a simple static PKGBUILD value: {raw!r}")
+    return next(value for value in match.groups() if value is not None)
 
 
 def _parse_pkgbuild(path: Path) -> ParsedVersion:
@@ -245,48 +228,27 @@ def _parse_pkgbuild(path: Path) -> ParsedVersion:
 
 
 def _strip_cmake_comments(text: str) -> str:
-    cleaned_lines: list[str] = []
-    for line in text.splitlines():
-        out: list[str] = []
-        in_quotes = False
-        escaped = False
-        for ch in line:
-            if escaped:
-                out.append(ch)
-                escaped = False
-            elif ch == "\\" and in_quotes:
-                out.append(ch)
-                escaped = True
-            elif ch == '"':
-                in_quotes = not in_quotes
-                out.append(ch)
-            elif ch == "#" and not in_quotes:
-                break
-            else:
-                out.append(ch)
-        cleaned_lines.append("".join(out))
-    return "\n".join(cleaned_lines)
+    tokens = re.compile(r'"(?:\\.|[^"\\])*"|#\[(=*)\[.*?\]\1\]|#[^\n]*', re.DOTALL)
+    return tokens.sub(lambda m: " " if m.group().startswith("#") else m.group(), text)
 
 
 def _parse_cmake_mv(path: Path) -> ParsedVersion:
     text = _strip_cmake_comments(path.read_text(encoding="utf-8"))
 
     mv_match = re.search(
-        r'\bset\s*\(\s*MV_VERSION\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s\)]+))',
+        r'\b(?i:set)\s*\(\s*MV_VERSION\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s\)]+))',
         text,
-        re.IGNORECASE,
     )
     if mv_match:
         version = next(g for g in mv_match.groups() if g is not None).strip()
         if version:
             return ParsedVersion(path=path, resolved_format="cmake-mv", version=version)
 
-    for proj_match in re.finditer(r"\bproject\s*\(([^)]*)\)", text, re.IGNORECASE | re.DOTALL):
+    for proj_match in re.finditer(r"\b(?i:project)\s*\(([^)]*)\)", text, re.DOTALL):
         body = proj_match.group(1)
         ver_match = re.search(
             r'\bVERSION\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s\)]+))',
             body,
-            re.IGNORECASE,
         )
         if ver_match:
             version = next(g for g in ver_match.groups() if g is not None).strip()
@@ -422,6 +384,8 @@ def verify_version_against_tag(
                 f"{parsed_ver.path}: PKGBUILD pkgver={parsed_ver.version!r} does not match "
                 f"expected pkgver {parsed_tag.pkgver!r} from tag {parsed_tag.tag!r}"
             )
+        if check_pkgrel and parsed_ver.pkgrel is None and not parsed_ver.templated:
+            raise PreflightError(f"{parsed_ver.path}: missing top-level pkgrel assignment")
         if check_pkgrel and parsed_ver.pkgrel is not None and not is_templated(parsed_ver.pkgrel):
             actual_rel = _effective_pkgrel(parsed_ver.pkgrel)
             allowed = {parsed_tag.pkgrel}
@@ -469,7 +433,13 @@ def verify_versions_in_sync(parsed_versions: list[ParsedVersion]) -> str:
 
     for pv in concrete:
         if pv.resolved_format == "pkgbuild":
-            if pv.version != expected_pkgver:
+            matches = pv.version == expected_pkgver
+            if not matches and ref.resolved_format == "pyproject":
+                pre = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(alpha|beta|rc)([0-9]*)", pv.version)
+                if pre:
+                    base, kind, serial = pre.groups()
+                    matches = ref.version in _pep440_variants(f"{base}-{kind}{serial}")
+            if not matches:
                 raise PreflightError(
                     f"Version mismatch: {pv.path} has pkgver={pv.version!r}, "
                     f"expected {expected_pkgver!r} (from {ref.path}: {ref.version!r})"

@@ -34,6 +34,15 @@ validate_bool "RUN_NAMCAP" "$RUN_NAMCAP"
 validate_bool "CHECK_LICENSE" "$CHECK_LICENSE"
 validate_bool "CHECK_SOURCE_REVISION" "$CHECK_SOURCE_REVISION"
 
+workspace="$(pwd -P)"
+input_paths=("$PACKAGES_DIR" "$CHECK_FILES_DIR" "$NAMCAP_IGNORE" packaging/arch/aur-depends)
+[[ "$CHECK_SCRIPT" == "none" ]] || input_paths+=("$CHECK_SCRIPT")
+for input_path in "${input_paths[@]}"; do
+  [[ -n "$input_path" && "$input_path" != /* ]] || continue
+  resolved="$(realpath -m -- "$input_path")"
+  [[ "$resolved" == "$workspace" || "$resolved" == "$workspace/"* ]] || fail "Relative input leaves the workspace: ${input_path}"
+done
+
 [[ -d "$PACKAGES_DIR" ]] || fail "PACKAGES_DIR does not exist: ${PACKAGES_DIR}"
 PACKAGES_ABS="$(cd "$PACKAGES_DIR" && pwd)"
 
@@ -53,7 +62,7 @@ ASSUME_FILE="${CONFIG_DIR}/assume-installed.txt"
 append_assume_entries() {
   local line token
   local -a tokens=()
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"
     read -r -a tokens <<< "$line"
     for token in "${tokens[@]}"; do

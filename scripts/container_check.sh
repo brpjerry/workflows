@@ -15,17 +15,20 @@ filter_namcap_output() {
 
   if [[ -n "$ignore_file" && -f "$ignore_file" ]]; then
     pattern_file="$(mktemp)"
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
       [[ "$line" =~ ^[[:space:]]*$ ]] && continue
       [[ "$line" =~ ^[[:space:]]*# ]] && continue
       printf '%s\n' "$line" >> "$pattern_file"
     done < "$ignore_file"
   fi
 
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] || continue
     printf '%s\n' "$line"
-    if [[ "$line" == *" E: "* ]]; then
+    if [[ "$line" == "Error: "* ]]; then
+      unignored_errors+=("$line")
+      had_error=1
+    elif [[ "$line" == *" E: "* ]]; then
       if [[ -n "$pattern_file" && -s "$pattern_file" ]] && printf '%s\n' "$line" | grep -Eq -f "$pattern_file"; then
         echo "container-check: (ignored namcap error via ignore list)"
       else
@@ -70,7 +73,7 @@ else
     if [[ "$token" == *"/"* || "$token" == *".."* ]]; then
       fail "Invalid package selector '${token}' (must be a basename or glob inside packages-dir)"
     fi
-    mapfile -t matches < <(find /packages -maxdepth 1 -type f -name "$token" | sort)
+    mapfile -d '' -t matches < <(find /packages -maxdepth 1 -type f -name '*.pkg.tar.zst' -name "$token" -print0 | sort -z)
     if [[ "${#matches[@]}" -eq 0 ]]; then
       fail "Package selector '${token}' matched no files in /packages"
     fi
@@ -140,7 +143,7 @@ fi
 
 assume_args=()
 if [[ -s /config/assume-installed.txt ]]; then
-  while IFS= read -r entry; do
+  while IFS= read -r entry || [[ -n "$entry" ]]; do
     [[ -n "$entry" ]] && assume_args+=(--assume-installed "$entry")
   done < /config/assume-installed.txt
 fi
@@ -176,12 +179,24 @@ if [[ "${CHECK_SOURCE_REVISION:-false}" == "true" ]]; then
   for name in "${pkgnames[@]}"; do
     rev_file="/usr/share/doc/${name}/source-revision"
     [[ -f "$rev_file" ]] || fail "Missing source-revision file: ${rev_file}"
-    rev_val="$(tr -d '[:space:]' < "$rev_file")"
+    rev_val="$(<"$rev_file")"
     if [[ ! "$rev_val" =~ ^[0-9a-f]{40}$ ]]; then
       fail "Invalid 40-char commit SHA in ${rev_file}: '${rev_val}'"
     fi
     echo "container-check: verified ${rev_file} (${rev_val:0:12})"
   done
+fi
+
+# 6. Run custom check script as unprivileged tester BEFORE installing check tooling
+#    so check tools cannot mask undeclared runtime dependencies.
+if [[ -f /checks/check.sh ]]; then
+  root_before_check="$(find /root -mindepth 1 2>/dev/null | sort || true)"
+  echo "container-check: running /checks/check.sh as unprivileged tester from /tmp"
+  if ! id -u tester >/dev/null 2>&1; then
+    useradd --create-home tester
+  fi
+  runuser -u tester -- bash -lc 'cd /tmp && exec /bin/bash /checks/check.sh'
+  assert_root_unchanged "$root_before_check" "check script"
 fi
 
 # Collect installed .desktop files and systemd units owned by the packages.
@@ -221,7 +236,7 @@ while IFS= read -r installed_path; do
   esac
 done < <(pacman -Qlq "${pkgnames[@]}")
 
-# 6. Install check tooling AFTER pacman -U so test tools cannot hide missing depends.
+# 7. Install check tooling AFTER pacman -U and custom check script.
 check_tools=()
 if [[ "${RUN_NAMCAP:-true}" == "true" ]]; then
   check_tools+=(namcap)
@@ -238,64 +253,51 @@ if [[ "${#check_tools[@]}" -gt 0 ]]; then
   pacman -S --noconfirm --needed "${check_tools[@]}"
 fi
 
-# 7. Run namcap on each built package.
+# 8. Run namcap on each built package.
 if [[ "${RUN_NAMCAP:-true}" == "true" ]]; then
   mkdir -p /tmp/namcap-cache
   for pkg in "${selected_pkgs[@]}"; do
     echo "container-check: running namcap on $(basename "$pkg")"
-    namcap_out="$(XDG_CACHE_HOME=/tmp/namcap-cache namcap "$pkg" 2>&1 || true)"
+    if ! namcap_out="$(XDG_CACHE_HOME=/tmp/namcap-cache namcap "$pkg" 2>&1)"; then
+      printf '%s\n' "$namcap_out" >&2
+      fail "namcap failed to analyze ${pkg}"
+    fi
     filter_namcap_output "/config/namcap-ignore.txt" <<< "$namcap_out"
   done
 fi
 
-# 8. Validate installed .desktop files.
+# 9. Validate installed .desktop files.
 for df in "${desktop_files[@]}"; do
   echo "container-check: validating desktop file ${df}"
   desktop-file-validate "$df"
 done
 
-# 9. Validate systemd unit files and ensure none were auto-enabled in /etc/systemd.
+# 10. Validate systemd unit files and reject dependency links to package-owned units.
+if (( ${#system_units[@]} + ${#user_units[@]} )); then
+  declare -A enabled_units=()
+  shopt -s nullglob
+  for link in /{etc,usr/lib}/systemd/{system,user}/*.{wants,requires,upholds}/*; do
+    [[ -L "$link" && -f "$link" ]] || continue
+    enabled_units["$(realpath -- "$link")"]="$link"
+  done
+  shopt -u nullglob
+  for unit in "${system_units[@]}" "${user_units[@]}"; do
+    unit_real="$(realpath -- "$unit")"
+    [[ -z "${enabled_units[$unit_real]+x}" ]] || fail "Unexpected auto-enabled unit: ${enabled_units[$unit_real]}"
+  done
+fi
+
 for unit in "${system_units[@]}"; do
-  unit_base="$(basename "$unit")"
   echo "container-check: verifying system unit ${unit}"
   systemd-analyze --man=no verify "$unit"
-  if [[ -d /etc/systemd/system ]]; then
-    shopt -s nullglob
-    wants_links=(/etc/systemd/system/*.wants/"$unit_base")
-    shopt -u nullglob
-    if [[ "${#wants_links[@]}" -gt 0 ]]; then
-      fail "Unexpected auto-enabled system unit symlink(s): ${wants_links[*]}"
-    fi
-  fi
 done
 
 if [[ "${#user_units[@]}" -gt 0 ]]; then
   mkdir -p /run/user/0
   for unit in "${user_units[@]}"; do
-    unit_base="$(basename "$unit")"
     echo "container-check: verifying user unit ${unit}"
     XDG_RUNTIME_DIR=/run/user/0 systemd-analyze --user --man=no verify "$unit"
-    if [[ -d /etc/systemd/user ]]; then
-      shopt -s nullglob
-      wants_links=(/etc/systemd/user/*.wants/"$unit_base")
-      shopt -u nullglob
-      if [[ "${#wants_links[@]}" -gt 0 ]]; then
-        fail "Unexpected auto-enabled user unit symlink(s): ${wants_links[*]}"
-      fi
-    fi
   done
 fi
-
-# 10. Run custom check script as unprivileged tester user from /tmp.
-root_before_check="$(find /root -mindepth 1 2>/dev/null | sort || true)"
-if [[ -f /checks/check.sh ]]; then
-  echo "container-check: running /checks/check.sh as unprivileged tester from /tmp"
-  if ! id -u tester >/dev/null 2>&1; then
-    useradd --create-home tester
-  fi
-  runuser -u tester -- bash -lc 'cd /tmp && exec /bin/bash /checks/check.sh'
-fi
-
-assert_root_unchanged "$root_before_check" "check script"
 
 echo "container-check: all checks passed"

@@ -13,6 +13,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARCH_BUILD_SH = REPO_ROOT / "scripts" / "arch_build.sh"
+ARCH_CHECK_SH = REPO_ROOT / "scripts" / "arch_check.sh"
 CONTAINER_CHECK_SH = REPO_ROOT / "scripts" / "container_check.sh"
 
 
@@ -201,6 +202,198 @@ class TestArchBuildSnapshot(unittest.TestCase):
             self.assertNotEqual(res_modified.returncode, 0)
             self.assertIn("dirty", res_modified.stderr)
 
+            # Reset modification, disable showUntrackedFiles in git config, verify untracked still refused.
+            subprocess.run(["git", "checkout", "--", "app.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "status.showUntrackedFiles", "no"], cwd=repo, check=True)
+            (repo / "sneaky.tmp").write_text("sneaky\n", encoding="utf-8")
+            res_cfg = _run_arch_build(repo, root / "stage_cfg")
+            self.assertNotEqual(res_cfg.returncode, 0)
+            self.assertIn("dirty", res_cfg.stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_ignored_pkg_and_sidecar_symlink_not_staged(self) -> None:
+        pkgbuild = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar')\n"
+            "sha256sums=('SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = root / "outside-secret.conf"
+            secret.write_text("TOP_SECRET=1\n", encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, pkgbuild)
+            (repo / ".gitignore").write_text("*.pkg.tar.zst\n", encoding="utf-8")
+            os.symlink(secret, repo / "packaging" / "arch" / "leak.conf")
+            subprocess.run(["git", "add", ".gitignore", "packaging/arch/leak.conf"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add gitignore and symlink"], cwd=repo, check=True)
+
+            # Place a gitignored stale package right beside PKGBUILD.
+            (repo / "packaging" / "arch" / "stale-0.9-1-x86_64.pkg.tar.zst").write_bytes(b"stale")
+
+            stage = root / "stage"
+            res = _run_arch_build(repo, stage)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertFalse((stage / "stale-0.9-1-x86_64.pkg.tar.zst").exists())
+            self.assertFalse((stage / "leak.conf").exists())
+            self.assertTrue((stage / "demo.service").is_file())
+
+    # Bugs caught: 0, False positives: 0
+    def test_prepare_mode_source_revision_symlink_does_not_overwrite_sentinel(self) -> None:
+        pkgbuild = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar')\n"
+            "sha256sums=('SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sentinel = root / "sentinel.txt"
+            sentinel.write_text("DO_NOT_OVERWRITE\n", encoding="utf-8")
+
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, pkgbuild)
+            os.symlink(sentinel, repo / ".source-revision")
+            subprocess.run(["git", "add", ".source-revision"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "symlink revision marker"], cwd=repo, check=True)
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            stage = root / "stage"
+            res = _run_arch_build(
+                repo,
+                stage,
+                {"SOURCE_MODE": "prepare", "PREPARE_CMD": "true"},
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE\n")
+            staged_rev = stage / "repo" / ".source-revision"
+            self.assertFalse(staged_rev.is_symlink())
+            self.assertEqual(staged_rev.read_text(encoding="utf-8").strip(), commit)
+
+    # Bugs caught: 0, False positives: 0
+    def test_non_empty_staging_dir_and_output_dir_refused(self) -> None:
+        pkgbuild = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar')\n"
+            "sha256sums=('SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, pkgbuild)
+
+            # Non-empty --staging-dir must be refused without deleting existing files.
+            stage = root / "existing_stage"
+            (stage / "repo").mkdir(parents=True)
+            keep = stage / "repo" / "important.txt"
+            keep.write_text("keep\n", encoding="utf-8")
+
+            res_stage = _run_arch_build(repo, stage, {"SOURCE_MODE": "git-local"})
+            self.assertNotEqual(res_stage.returncode, 0)
+            self.assertIn("must be empty", res_stage.stderr)
+            self.assertEqual(keep.read_text(encoding="utf-8"), "keep\n")
+
+            # Non-empty OUTPUT_DIR must be refused before launching a container.
+            out_dir = root / "dist"
+            out_dir.mkdir()
+            (out_dir / "old-0.1-1-any.pkg.tar.zst").write_bytes(b"old")
+            env = os.environ.copy()
+            env["OUTPUT_DIR"] = str(out_dir)
+            env["PKGBUILD_DIR"] = "packaging/arch"
+            res_out = subprocess.run(
+                ["bash", str(ARCH_BUILD_SH), "--repo-root", str(repo)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_out.returncode, 0)
+            self.assertIn("empty output directory", res_out.stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_sha256sums_inline_comment_and_mixed_quoting(self) -> None:
+        mixed_pb = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar' 'a' 'b')\n"
+            "sha256sums=( # 'SKIP' inside inline comment\n"
+            '  "SKIP" \'SKIP\' SKIP\n'
+            ")\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, mixed_pb)
+
+            stage = root / "stage"
+            res = _run_arch_build(repo, stage)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            sha = _sha256(stage / "source.tar")
+            staged_pb = (stage / "PKGBUILD").read_text(encoding="utf-8")
+            self.assertIn("# 'SKIP' inside inline comment", staged_pb)
+            self.assertIn(f"  '{sha}' 'SKIP' SKIP\n", staged_pb)
+
+        bare_first_pb = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar' 'a')\n"
+            "sha256sums=(SKIP 'SKIP') # 'SKIP'\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, bare_first_pb)
+
+            stage = root / "stage"
+            res = _run_arch_build(repo, stage)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            sha = _sha256(stage / "source.tar")
+            staged_pb = (stage / "PKGBUILD").read_text(encoding="utf-8")
+            self.assertIn(f"sha256sums=('{sha}' 'SKIP') # 'SKIP'\n", staged_pb)
+
+    # Bugs caught: 0, False positives: 0
+    def test_arch_check_rejects_relative_symlink_escaping_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.sh"
+            outside.write_text("echo leak\n", encoding="utf-8")
+
+            ws = root / "workspace"
+            (ws / "dist").mkdir(parents=True)
+            (ws / "packaging" / "arch").mkdir(parents=True)
+            os.symlink(outside, ws / "packaging" / "arch" / "check.sh")
+
+            env = os.environ.copy()
+            env["PACKAGES_DIR"] = "dist"
+            env["CHECK_SCRIPT"] = "packaging/arch/check.sh"
+            res = subprocess.run(
+                ["bash", str(ARCH_CHECK_SH)],
+                cwd=ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("leaves the workspace", res.stderr)
+
     # Bugs caught: 0, False positives: 0
     def test_sha256sums_first_skip_replacement_and_missing_skip_failure(self) -> None:
         multiline_pb = (
@@ -335,6 +528,21 @@ class TestNamcapIgnoreFilter(unittest.TestCase):
             res_fail = self._run_filter(mixed, ignore_file)
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertIn("Missing custom license directory", res_fail.stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_ignore_file_without_trailing_newline_and_tool_error_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # No trailing newline on the final pattern.
+            ignore_file = Path(tmp) / "namcap-ignore.txt"
+            ignore_file.write_text("^demo E: Ignored without newline$", encoding="utf-8")
+
+            res_ok = self._run_filter("demo E: Ignored without newline", ignore_file)
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+
+            # namcap.py prints "Error: ..." and exits 0 on invalid/corrupt files; must still fail.
+            res_err = self._run_filter("Error: /packages/bad.pkg.tar not package or PKGBUILD\n", ignore_file)
+            self.assertNotEqual(res_err.returncode, 0)
+            self.assertIn("not package or PKGBUILD", res_err.stderr)
 
 
 if __name__ == "__main__":

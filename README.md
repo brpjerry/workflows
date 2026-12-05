@@ -12,9 +12,11 @@ uses: brpjerry/workflows/actions/<action>@<40-char-commit-sha>
 
 ### 1. `actions/preflight`
 
-Validates release tags, checks version alignment across project manifests and static `PKGBUILD`s, locates optional release notes, and emits normalized release metadata.
+Validates release tags, checks version alignment across project manifests and static `PKGBUILD`s, locates optional release notes, and emits normalized release metadata. The action and standalone script require Python 3.11 or later on `PATH` as `python3`.
 
 **Supported tag forms**
+
+`X.Y.Z` below stands for one or more dot-separated numeric components.
 - Normal release: `vX.Y.Z` (`pkgver=X.Y.Z`, `pkgrel=1`, `arch-only=false`, `prerelease=false`)
 - Arch-only rebuild: `vX.Y.Z-N` where `N >= 2` (`pkgver=X.Y.Z`, `pkgrel=N`, `arch-only=true`, `prerelease=false`; `-0` and `-1` are rejected)
 - Prerelease: `vX.Y.Z-(alpha|beta|rc)[.N|N]` (`pkgver=X.Y.Z<pre-without-dots>`, `pkgrel=1`, `arch-only=false`, `prerelease=true`)
@@ -53,13 +55,13 @@ Validates release tags, checks version alignment across project manifests and st
 
 ### 2. `actions/arch-build`
 
-Builds Arch Linux `.pkg.tar.zst` packages deterministically inside `docker.io/library/archlinux:base` (supports `CONTAINER_ENGINE=podman` locally).
+Builds Arch Linux `.pkg.tar.zst` packages inside `docker.io/library/archlinux:base`. Archive mode produces a deterministic source tarball. Final packages depend on the Arch packages available at build time. Set `CONTAINER_ENGINE=podman` for local Podman builds.
 
-- Refuses dirty git working trees before staging.
-- `source-mode: archive` (default): exports committed `HEAD` via `git archive`, injects deterministic `.source-revision` using `SOURCE_DATE_EPOCH`, stages non-script sidecar files from `pkgbuild-dir`, replaces the first `'SKIP'` entry in `sha256sums=(...)` with the computed SHA-256, and verifies replacement.
+- Refuses dirty git working trees before staging and requires an empty `output-dir` for each build.
+- `source-mode: archive` (default): exports committed `HEAD` via `git archive`, injects deterministic `.source-revision` using `SOURCE_DATE_EPOCH`, stages committed non-script sidecar files from `pkgbuild-dir`, replaces the first `'SKIP'` entry in `sha256sums=(...)` with the computed SHA-256, and verifies replacement.
 - `source-mode: prepare`: mounts a clean exported repository tree read-only at `/repo` and runs `prepare-cmd` inside the Arch container (receiving `RELEASE_TAG`, `PKGBUILD_PKGREL`, `PKGBUILD_PKGVER`, `SOURCE_REVISION`, and `SOURCE_DATE_EPOCH`).
 - `source-mode: git-local`: mounts a clean credential-free local git clone at `/repo:ro` and passes `_source=git+file:///repo` and `_ref=commit=<HEAD>` (optionally running `prepare-cmd`).
-- Automatically excludes `aur-depends` (and `packaging/arch/aur-depends` if present) when resolving repository dependencies.
+- Excludes dependencies listed in the `aur-depends` input, `<pkgbuild-dir>/aur-depends`, or the prepared `/build/aur-depends` file when resolving repository dependencies.
 - Refuses `*-debug-*.pkg.tar.zst` packages unless `allow-debug: 'true'`.
 - Verifies `.PKGINFO` `pkgver` against `pkgver`/`pkgrel` inputs when supplied.
 
@@ -84,8 +86,8 @@ Installs and verifies built `.pkg.tar.zst` packages inside a **fresh** `docker.i
 2. Installs packages via `pacman -U` (with `--assume-installed` from input and `packaging/arch/aur-depends` if present) **before** installing check tools so runtime `depends` are strictly verified.
 3. Verifies file integrity via `pacman -Qkk` (with `NoExtract` overridden for tested package docs).
 4. Optionally validates `/usr/share/doc/<pkgname>/source-revision` contains a 40-char commit SHA (`check-source-revision: 'true'`).
-5. Installs and runs `namcap` (filtering regexes in `namcap-ignore` and failing on any remaining ` E: ` error), `desktop-file-validate` for installed `.desktop` files, and `systemd-analyze verify` plus no-auto-enablement checks for installed systemd units.
-6. Runs `check-script` (if present and not `'none'`) as an unprivileged `tester` user from `/tmp`, then asserts no unexpected files were created in `/root`.
+5. Runs `check-script` (when configured and not `'none'`) as an unprivileged `tester` user from `/tmp` and checks for unexpected files in `/root` **before** installing check tooling so tools cannot mask undeclared runtime dependencies.
+6. Installs and runs `namcap` (filtering regexes in `namcap-ignore` and failing on any remaining ` E: ` error or tool failure), `desktop-file-validate` for installed `.desktop` files, and `systemd-analyze verify` plus dependency-link checks (`*.wants`, `*.requires`, `*.upholds`) for installed systemd units.
 
 **Example**
 ```yaml
@@ -101,13 +103,21 @@ Installs and verifies built `.pkg.tar.zst` packages inside a **fresh** `docker.i
 
 ### 4. `actions/publish-release`
 
-Atomically verifies, uploads, digest-checks, and publishes a GitHub Release:
+Protect release tags from updates and give each tag one release writer. Set the following concurrency group on every job that publishes that tag, including jobs in other workflows in the repository:
 
-1. Walks `files-dir`, ignores any pre-existing `SHA256SUMS`, rejects duplicate basenames, empty sets, `.db`/`.files` pacman repo databases, and `*-debug-*.pkg.tar.zst` (unless `allow-debug: 'true'`), and generates one unified sorted `SHA256SUMS` ending with `# commit: <commit>`.
+```yaml
+concurrency:
+  group: publish-${{ needs.preflight.outputs.tag }}
+  cancel-in-progress: false
+```
+
+The action stages assets on a draft and verifies their digests before publication:
+
+1. Walks `files-dir` (rejecting unreadable subtrees and out-of-tree symlinks), ignores any pre-existing `SHA256SUMS`, rejects duplicate basenames, empty sets, `.db`/`.files` pacman repo databases, and `*-debug-*.pkg.tar.zst` (unless `allow-debug: 'true'`), and generates one unified sorted `SHA256SUMS` ending with `# commit: <commit>`.
 2. Verifies the remote GitHub tag ref (peeling annotated tags up to 4 hops) resolves to `commit`.
-3. Refuses duplicate or already-published releases; resumes an existing draft only if `target_commitish == commit`, otherwise creates a new draft with `--verify-tag`.
+3. Refuses duplicate or already-published releases; resumes an existing draft only if `target_commitish == commit` (updating requested title, prerelease flag, and notes file if supplied), otherwise creates a new draft with `--verify-tag`.
 4. Uploads all assets and `SHA256SUMS` with `--clobber`.
-5. Fetches the draft release by ID and verifies the exact asset set and every asset's `sha256:` digest before flipping `draft=false` (unless `draft-only: 'true'`). Pass `mark-latest: 'false'` on Arch-only `pkgrel` rebuilds so `releases/latest` remains on the full cross-platform release.
+5. Fetches the draft release by ID, verifies the exact asset set, every asset's `sha256:` digest, unchanged draft identity, and unchanged remote tag ref before flipping `draft=false` (unless `draft-only: 'true'`). Pass `mark-latest: 'false'` on Arch-only `pkgrel` rebuilds so `releases/latest` remains on the full cross-platform release.
 
 **Example**
 ```yaml

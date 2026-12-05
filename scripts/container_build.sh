@@ -34,7 +34,7 @@ makepkg_env_args=(
   "MAKEFLAGS=-j$(nproc)"
 )
 if [[ -s /config/makepkg.env ]]; then
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] && makepkg_env_args+=("$line")
   done < /config/makepkg.env
 fi
@@ -62,7 +62,7 @@ load_aur_dep_file() {
   local line token bare
   local -a tokens=()
   [[ -f "$f" ]] || return 0
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%%#*}"
     read -r -a tokens <<< "$line"
     for token in "${tokens[@]}"; do
@@ -148,22 +148,23 @@ for pkg in "${built_pkgs[@]}"; do
     fail "Refusing debug package '${base}' (add options=(!debug) to PKGBUILD or pass allow-debug=true)"
   fi
 
-  actual_ver="$(bsdtar -xOf "$pkg" .PKGINFO | awk -F' = ' '$1 == "pkgver" { print $2; exit }')"
+  actual_ver="$(bsdtar -xOf "$pkg" .PKGINFO | awk -F' = ' '$1 == "pkgver" && !seen { print $2; seen = 1 }')"
   if [[ -z "$actual_ver" ]]; then
     fail "Could not read pkgver from .PKGINFO of ${base}"
   fi
 
+  ver_no_epoch="${actual_ver#*:}"
   if [[ -n "${PKGVER:-}" && -n "${PKGREL:-}" ]]; then
     expected_ver="${PKGVER}-${PKGREL}"
-    if [[ "$actual_ver" != "$expected_ver" ]]; then
+    if [[ "$ver_no_epoch" != "$expected_ver" ]]; then
       fail "${base}: .PKGINFO pkgver '${actual_ver}' != expected '${expected_ver}'"
     fi
   elif [[ -n "${PKGVER:-}" ]]; then
-    if [[ "$actual_ver" != "${PKGVER}-"* ]]; then
+    if [[ "$ver_no_epoch" != "${PKGVER}-"* ]]; then
       fail "${base}: .PKGINFO pkgver '${actual_ver}' does not match expected pkgver '${PKGVER}'"
     fi
   elif [[ -n "${PKGREL:-}" ]]; then
-    if [[ "$actual_ver" != *"-${PKGREL}" ]]; then
+    if [[ "$ver_no_epoch" != *"-${PKGREL}" ]]; then
       fail "${base}: .PKGINFO pkgver '${actual_ver}' does not match expected pkgrel '${PKGREL}'"
     fi
   fi
@@ -177,7 +178,7 @@ for pkg in "${built_pkgs[@]}"; do
 done
 
 if [[ -s /config/export-paths.txt ]]; then
-  while IFS=: read -r src dst; do
+  while IFS=: read -r src dst || [[ -n "$src" || -n "$dst" ]]; do
     [[ -n "$src" ]] || continue
     if [[ "$src" == /* ]]; then
       src_path="$src"
@@ -186,6 +187,7 @@ if [[ -s /config/export-paths.txt ]]; then
     fi
     [[ -e "$src_path" ]] || fail "export-paths source not found: ${src_path}"
     dst_path="/output/${dst}"
+    [[ ! -e "$dst_path" && ! -L "$dst_path" ]] || fail "Export destination already exists: ${dst}"
     mkdir -p "$(dirname "$dst_path")"
     cp -a "$src_path" "$dst_path"
     if [[ "${CHOWN_OUTPUT:-false}" == "true" ]]; then

@@ -105,8 +105,13 @@ def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Path]:
     if not files_dir.is_dir():
         raise PublishError(f"files-dir does not exist or is not a directory: {files_dir}")
 
+    asset_root = files_dir.resolve()
     seen_names: dict[str, Path] = {}
-    for root, _, filenames in os.walk(files_dir):
+
+    def walk_error(error: OSError) -> None:
+        raise PublishError(f"Could not enumerate release assets: {error}") from error
+
+    for root, _, filenames in os.walk(files_dir, onerror=walk_error):
         root_path = Path(root)
         for filename in sorted(filenames):
             full_path = root_path / filename
@@ -115,6 +120,8 @@ def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Path]:
             if filename == "SHA256SUMS":
                 print(f"publish-release: ignoring pre-existing SHA256SUMS at {full_path}")
                 continue
+            if full_path.is_symlink() and not full_path.resolve().is_relative_to(asset_root):
+                raise PublishError(f"Release asset points outside files-dir: {full_path}")
             reason = is_forbidden_asset(filename, allow_debug=allow_debug)
             if reason is not None:
                 raise PublishError(f"Forbidden release asset {filename!r}: {reason}")
@@ -299,6 +306,19 @@ def publish_release(
                     f"Existing draft release {existing.get('id')} for tag {config.tag!r} "
                     f"targets {existing_target!r}, expected {config.commit!r}"
                 )
+            metadata_args = [
+                "release",
+                "edit",
+                config.tag,
+                "--repo",
+                config.repo,
+                "--title",
+                config.title,
+                f"--prerelease={str(config.prerelease).lower()}",
+            ]
+            if config.notes_file is not None:
+                metadata_args.extend(["--notes-file", str(config.notes_file)])
+            gh_runner(metadata_args)
             draft = existing
             print(
                 f"publish-release: resuming existing draft id={draft['id']} "
@@ -378,6 +398,13 @@ def publish_release(
         )
 
         verified = verify_uploaded_assets(gh_runner, config.repo, release_id, expected_digests)
+        if (
+            verified.get("draft") is not True
+            or verified.get("tag_name") != config.tag
+            or verified.get("target_commitish") != config.commit
+        ):
+            raise PublishError(f"Draft release {release_id} changed during upload")
+        verify_remote_tag(gh_runner, config.repo, config.tag, config.commit)
         print(
             f"publish-release: verified {len(expected_digests)} uploaded asset digest(s) "
             f"on draft id={release_id}"
@@ -437,13 +464,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
+        if not args.files_dir.strip():
+            raise PublishError("files-dir is required")
         notes_path = Path(args.notes_file.strip()) if args.notes_file.strip() else None
         config = PublishConfig(
             repo=args.repo.strip(),
             tag=args.tag.strip(),
             commit=args.commit.strip(),
             title=args.title.strip(),
-            files_dir=Path(args.files_dir),
+            files_dir=Path(args.files_dir.strip()),
             notes_file=notes_path,
             prerelease=parse_bool(args.prerelease, default=False),
             draft_only=parse_bool(args.draft_only, default=False),
