@@ -50,9 +50,38 @@ filter_namcap_output() {
   return 0
 }
 
-# Allow unit testing the namcap ignore filtering logic directly on the host.
+validate_source_revision_file() {
+  local rev_file="$1"
+  [[ -f "$rev_file" ]] || fail "Missing source-revision file: ${rev_file}"
+
+  local byte_len nul_count nl_count cr_count rev_val
+  byte_len="$(wc -c < "$rev_file")"
+  nul_count="$(tr -dc '\0' < "$rev_file" | wc -c)"
+  nl_count="$(tr -dc '\n' < "$rev_file" | wc -c)"
+  cr_count="$(tr -dc '\r' < "$rev_file" | wc -c)"
+
+  if (( byte_len < 40 || byte_len > 42 || nul_count != 0 || nl_count > 1 )); then
+    fail "Invalid 40-char commit SHA in ${rev_file}"
+  fi
+  if (( cr_count > 0 && !(cr_count == 1 && nl_count == 1 && byte_len == 42) )); then
+    fail "Invalid 40-char commit SHA in ${rev_file}"
+  fi
+
+  rev_val="$(<"$rev_file")"
+  rev_val="${rev_val%$'\r'}"
+  if [[ ! "$rev_val" =~ ^[0-9a-f]{40}$ ]]; then
+    fail "Invalid 40-char commit SHA in ${rev_file}: '${rev_val}'"
+  fi
+  echo "container-check: verified ${rev_file} (${rev_val:0:12})"
+}
+
+# Allow unit testing container helper logic directly on the host.
 if [[ "${1:-}" == "--filter-namcap" ]]; then
   filter_namcap_output "${2:-}"
+  exit $?
+fi
+if [[ "${1:-}" == "--check-source-revision" ]]; then
+  validate_source_revision_file "${2:-}"
   exit $?
 fi
 
@@ -177,13 +206,7 @@ done
 # 5. Verify source-revision if requested.
 if [[ "${CHECK_SOURCE_REVISION:-false}" == "true" ]]; then
   for name in "${pkgnames[@]}"; do
-    rev_file="/usr/share/doc/${name}/source-revision"
-    [[ -f "$rev_file" ]] || fail "Missing source-revision file: ${rev_file}"
-    rev_val="$(<"$rev_file")"
-    if [[ ! "$rev_val" =~ ^[0-9a-f]{40}$ ]]; then
-      fail "Invalid 40-char commit SHA in ${rev_file}: '${rev_val}'"
-    fi
-    echo "container-check: verified ${rev_file} (${rev_val:0:12})"
+    validate_source_revision_file "/usr/share/doc/${name}/source-revision"
   done
 fi
 
@@ -255,10 +278,10 @@ fi
 
 # 8. Run namcap on each built package.
 if [[ "${RUN_NAMCAP:-true}" == "true" ]]; then
-  mkdir -p /tmp/namcap-cache
+  namcap_cache="$(mktemp -d)"
   for pkg in "${selected_pkgs[@]}"; do
     echo "container-check: running namcap on $(basename "$pkg")"
-    if ! namcap_out="$(XDG_CACHE_HOME=/tmp/namcap-cache namcap "$pkg" 2>&1)"; then
+    if ! namcap_out="$(XDG_CACHE_HOME="$namcap_cache" namcap "$pkg" 2>&1)"; then
       printf '%s\n' "$namcap_out" >&2
       fail "namcap failed to analyze ${pkg}"
     fi
@@ -274,16 +297,36 @@ done
 
 # 10. Validate systemd unit files and reject dependency links to package-owned units.
 if (( ${#system_units[@]} + ${#user_units[@]} )); then
-  declare -A enabled_units=()
+  declare -A enabled_targets=()
+  declare -A enabled_system_names=()
+  declare -A enabled_user_names=()
   shopt -s nullglob
-  for link in /{etc,usr/lib}/systemd/{system,user}/*.{wants,requires,upholds}/*; do
-    [[ -L "$link" && -f "$link" ]] || continue
-    enabled_units["$(realpath -- "$link")"]="$link"
+  for link in /{etc,usr/lib}/systemd/system/*.{wants,requires,upholds}/*; do
+    [[ -L "$link" ]] || continue
+    enabled_system_names["$(basename "$link")"]="$link"
+    if [[ -f "$link" ]]; then
+      enabled_targets["$(realpath -- "$link")"]="$link"
+    fi
+  done
+  for link in /{etc,usr/lib}/systemd/user/*.{wants,requires,upholds}/*; do
+    [[ -L "$link" ]] || continue
+    enabled_user_names["$(basename "$link")"]="$link"
+    if [[ -f "$link" ]]; then
+      enabled_targets["$(realpath -- "$link")"]="$link"
+    fi
   done
   shopt -u nullglob
-  for unit in "${system_units[@]}" "${user_units[@]}"; do
+  for unit in "${system_units[@]}"; do
     unit_real="$(realpath -- "$unit")"
-    [[ -z "${enabled_units[$unit_real]+x}" ]] || fail "Unexpected auto-enabled unit: ${enabled_units[$unit_real]}"
+    unit_base="$(basename "$unit")"
+    [[ -z "${enabled_targets[$unit_real]+x}" ]] || fail "Unexpected auto-enabled system unit: ${enabled_targets[$unit_real]}"
+    [[ -z "${enabled_system_names[$unit_base]+x}" ]] || fail "Unexpected auto-enabled system unit link: ${enabled_system_names[$unit_base]}"
+  done
+  for unit in "${user_units[@]}"; do
+    unit_real="$(realpath -- "$unit")"
+    unit_base="$(basename "$unit")"
+    [[ -z "${enabled_targets[$unit_real]+x}" ]] || fail "Unexpected auto-enabled user unit: ${enabled_targets[$unit_real]}"
+    [[ -z "${enabled_user_names[$unit_base]+x}" ]] || fail "Unexpected auto-enabled user unit link: ${enabled_user_names[$unit_base]}"
   done
 fi
 

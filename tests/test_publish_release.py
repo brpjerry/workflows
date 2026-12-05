@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -492,7 +493,8 @@ class TestPublishRelease(unittest.TestCase):
             self.assertIn("--latest=false", edit_call)
 
     # Bugs caught: 0, False positives: 0
-    def test_empty_files_dir_cli_rejected(self) -> None:
+    @patch.object(pr, "publish_release", autospec=True)
+    def test_empty_files_dir_cli_rejected(self, publish: Mock) -> None:
         rc = pr.main(
             [
                 "--repo",
@@ -508,6 +510,29 @@ class TestPublishRelease(unittest.TestCase):
             ]
         )
         self.assertEqual(rc, 1)
+        publish.assert_not_called()
+
+    # Bugs caught: 0, False positives: 0
+    @patch.object(pr, "publish_release", autospec=True)
+    def test_nonblank_files_dir_preserves_trailing_space(self, publish: Mock) -> None:
+        rc = pr.main(
+            [
+                "--repo",
+                "brpjerry/demo",
+                "--tag",
+                "v1.0.0",
+                "--commit",
+                SAMPLE_COMMIT,
+                "--title",
+                "demo v1.0.0",
+                "--files-dir",
+                "artifacts ",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        publish.assert_called_once()
+        cfg = publish.call_args.args[0]
+        self.assertEqual(cfg.files_dir, Path("artifacts "))
 
     # Bugs caught: 0, False positives: 0
     def test_out_of_tree_symlink_refused_and_in_tree_symlink_allowed(self) -> None:
@@ -530,6 +555,46 @@ class TestPublishRelease(unittest.TestCase):
             os.symlink(target, files_dir / "alias.tar.zst")
             collected = pr.collect_release_files(files_dir, allow_debug=False)
             self.assertEqual([p.name for p in collected], ["alias.tar.zst", "pkg.tar.zst"])
+            # Collected paths must be resolved physical paths inside files_dir.
+            self.assertEqual(collected[0].path, target.resolve())
+            self.assertFalse(collected[0].path.is_symlink())
+
+            # Full publish preserves alias.tar.zst name even though resolved target is pkg.tar.zst.
+            fake = FakeGitHub()
+            res = pr.publish_release(
+                pr.PublishConfig(
+                    repo="brpjerry/demo",
+                    tag="v1.0.0",
+                    commit=SAMPLE_COMMIT,
+                    title="demo v1.0.0",
+                    files_dir=files_dir,
+                ),
+                gh_runner=fake,
+                sleep_fn=lambda _: None,
+            )
+            self.assertFalse(res["draft"])
+            self.assertIn("alias.tar.zst", fake.uploaded_contents)
+            self.assertIn("pkg.tar.zst", fake.uploaded_contents)
+
+    # Bugs caught: 0, False positives: 0
+    def test_unstatable_file_in_readable_dir_fails_collection(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 0444 does not block root stat")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "artifacts"
+            readable = root / "ok"
+            no_exec = root / "list_only"
+            readable.mkdir(parents=True)
+            no_exec.mkdir(parents=True)
+            (readable / "ok.tar.zst").write_bytes(b"ok")
+            (no_exec / "hidden.tar.zst").write_bytes(b"hidden")
+            # Readable directory listing (r--), no execute bit -> os.stat fails with PermissionError.
+            no_exec.chmod(0o444)
+            try:
+                with self.assertRaisesRegex(pr.PublishError, "Could not stat"):
+                    pr.collect_release_files(root, allow_debug=False)
+            finally:
+                no_exec.chmod(0o755)
 
     # Bugs caught: 0, False positives: 0
     def test_unreadable_subtree_fails_collection(self) -> None:

@@ -185,6 +185,13 @@ class TestManifestParsers(unittest.TestCase):
             pb_hash.write_text("pkgname=demo\npkgver=1.2.3#notcomment\npkgrel=1\n", encoding="utf-8")
             self.assertEqual(preflight.parse_manifest(pb_hash, "pkgbuild").version, "1.2.3#notcomment")
 
+            # Trailing ';' terminator (with optional comment) is valid static shell syntax.
+            pb_semi = root / "PKGBUILD.semi"
+            pb_semi.write_text("pkgname=demo\npkgver='1.2.3'; # ok\npkgrel=1;\n", encoding="utf-8")
+            parsed_semi = preflight.parse_manifest(pb_semi, "pkgbuild")
+            self.assertEqual(parsed_semi.version, "1.2.3")
+            self.assertEqual(parsed_semi.pkgrel, "1")
+
     # Bugs caught: 0, False positives: 0
     def test_pkgbuild_missing_pkgrel_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +218,9 @@ class TestManifestParsers(unittest.TestCase):
                 'set(MV_VERSION "0.0.2")\n'
                 "]=]\n"
                 'set(mv_version "0.0.3")\n'
-                'SET(MV_VERSION "5.6.7")\n',
+                'message(STATUS [[ literal #[[ marker inside bracket arg ]])\n'
+                'SET(MV_VERSION "5.6.7")\n'
+                'message(STATUS [[ closing ]] later ]])\n',
                 encoding="utf-8",
             )
             self.assertEqual(preflight.parse_manifest(cmake, "auto").version, "5.6.7")
@@ -338,6 +347,27 @@ class TestPreflightWorkflow(unittest.TestCase):
                         ]
                     )
                     self.assertEqual(rc, expected_rc)
+
+            # Two PKGBUILDs with conflicting Arch spellings must fail even if both map to Python 1.2.3a0.
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\nversion = "1.2.3a0"\n', encoding="utf-8"
+            )
+            (root / "PKGBUILD").write_text("pkgver=1.2.3alpha\npkgrel=1\n", encoding="utf-8")
+            (root / "PKGBUILD.alt").write_text("pkgver=1.2.3alpha0\npkgrel=1\n", encoding="utf-8")
+            rc_conflict = preflight.main(
+                [
+                    "--check-sync",
+                    "--repo-root",
+                    str(root),
+                    "--manifest-path",
+                    "pyproject.toml",
+                    "--pkgbuild-path",
+                    "PKGBUILD",
+                    "--extra-version-files",
+                    "pkgbuild:PKGBUILD.alt\n",
+                ]
+            )
+            self.assertEqual(rc_conflict, 1)
 
     # Bugs caught: 0, False positives: 0
     def test_allow_pkgrel_override_behavior(self) -> None:

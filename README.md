@@ -55,12 +55,13 @@ Validates release tags, checks version alignment across project manifests and st
 
 ### 2. `actions/arch-build`
 
-Builds Arch Linux `.pkg.tar.zst` packages inside `docker.io/library/archlinux:base`. Archive mode produces a deterministic source tarball. Final packages depend on the Arch packages available at build time. Set `CONTAINER_ENGINE=podman` for local Podman builds.
+Builds Arch Linux `.pkg.tar.zst` packages inside `docker.io/library/archlinux:base`. Archive mode produces a deterministic source tarball. Final packages depend on the Arch packages available at build time. Set `CONTAINER_ENGINE=podman` for local Podman builds. The host build script needs GNU `find` and GNU `realpath` on `PATH`.
 
 - Refuses dirty git working trees before staging and requires an empty `output-dir` for each build.
 - `source-mode: archive` (default): exports committed `HEAD` via `git archive`, injects deterministic `.source-revision` using `SOURCE_DATE_EPOCH`, stages committed non-script sidecar files from `pkgbuild-dir`, replaces the first `'SKIP'` entry in `sha256sums=(...)` with the computed SHA-256, and verifies replacement.
 - `source-mode: prepare`: mounts a clean exported repository tree read-only at `/repo` and runs `prepare-cmd` inside the Arch container (receiving `RELEASE_TAG`, `PKGBUILD_PKGREL`, `PKGBUILD_PKGVER`, `SOURCE_REVISION`, and `SOURCE_DATE_EPOCH`).
 - `source-mode: git-local`: mounts a clean credential-free local git clone at `/repo:ro` and passes `_source=git+file:///repo` and `_ref=commit=<HEAD>` (optionally running `prepare-cmd`).
+- Direct recipe staging copies Git blob contents. For Git LFS sidecars, those contents are pointer files. Use `prepare-cmd` to materialize and verify the referenced objects in `/build` before packaging.
 - Excludes dependencies listed in the `aur-depends` input, `<pkgbuild-dir>/aur-depends`, or the prepared `/build/aur-depends` file when resolving repository dependencies.
 - Refuses `*-debug-*.pkg.tar.zst` packages unless `allow-debug: 'true'`.
 - Verifies `.PKGINFO` `pkgver` against `pkgver`/`pkgrel` inputs when supplied.
@@ -80,7 +81,7 @@ Builds Arch Linux `.pkg.tar.zst` packages inside `docker.io/library/archlinux:ba
 
 ### 3. `actions/arch-check`
 
-Installs and verifies built `.pkg.tar.zst` packages inside a **fresh** `docker.io/library/archlinux:base` container with zero workspace leakage by default.
+Installs and verifies built `.pkg.tar.zst` packages inside a **fresh** `docker.io/library/archlinux:base` container with zero workspace leakage by default. The host check script needs GNU `realpath` on `PATH`.
 
 1. Validates `.PKGINFO` `license` fields (rejecting missing, empty, `unknown`, or bare `custom`).
 2. Installs packages via `pacman -U` (with `--assume-installed` from input and `packaging/arch/aur-depends` if present) **before** installing check tools so runtime `depends` are strictly verified.
@@ -113,7 +114,7 @@ concurrency:
 
 The action stages assets on a draft and verifies their digests before publication:
 
-1. Walks `files-dir` (rejecting unreadable subtrees and out-of-tree symlinks), ignores any pre-existing `SHA256SUMS`, rejects duplicate basenames, empty sets, `.db`/`.files` pacman repo databases, and `*-debug-*.pkg.tar.zst` (unless `allow-debug: 'true'`), and generates one unified sorted `SHA256SUMS` ending with `# commit: <commit>`.
+1. Walks `files-dir`, skips directory symlinks, and fails on directory enumeration errors or candidate file symlinks that resolve outside `files-dir`. It ignores any pre-existing `SHA256SUMS`, rejects duplicate basenames, empty sets, `.db`/`.files` pacman repo databases, and `*-debug-*.pkg.tar.zst` (unless `allow-debug: 'true'`), and generates one unified sorted `SHA256SUMS` ending with `# commit: <commit>`.
 2. Verifies the remote GitHub tag ref (peeling annotated tags up to 4 hops) resolves to `commit`.
 3. Refuses duplicate or already-published releases; resumes an existing draft only if `target_commitish == commit` (updating requested title, prerelease flag, and notes file if supplied), otherwise creates a new draft with `--verify-tag`.
 4. Uploads all assets and `SHA256SUMS` with `--clobber`.

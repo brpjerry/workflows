@@ -304,13 +304,16 @@ class TestArchBuildSnapshot(unittest.TestCase):
             self.assertIn("must be empty", res_stage.stderr)
             self.assertEqual(keep.read_text(encoding="utf-8"), "keep\n")
 
-            # Non-empty OUTPUT_DIR must be refused before launching a container.
+            # Non-empty OUTPUT_DIR (including via symlink) must be refused before launching a container.
             out_dir = root / "dist"
             out_dir.mkdir()
             (out_dir / "old-0.1-1-any.pkg.tar.zst").write_bytes(b"old")
-            env = os.environ.copy()
-            env["OUTPUT_DIR"] = str(out_dir)
-            env["PKGBUILD_DIR"] = "packaging/arch"
+            env = {
+                "PATH": os.environ["PATH"],
+                "CONTAINER_ENGINE": "false",
+                "OUTPUT_DIR": str(out_dir),
+                "PKGBUILD_DIR": "packaging/arch",
+            }
             res_out = subprocess.run(
                 ["bash", str(ARCH_BUILD_SH), "--repo-root", str(repo)],
                 env=env,
@@ -320,6 +323,70 @@ class TestArchBuildSnapshot(unittest.TestCase):
             )
             self.assertNotEqual(res_out.returncode, 0)
             self.assertIn("empty output directory", res_out.stderr)
+
+            out_link = root / "dist-link"
+            os.symlink(out_dir, out_link)
+            env_link = {
+                "PATH": os.environ["PATH"],
+                "CONTAINER_ENGINE": "false",
+                "OUTPUT_DIR": str(out_link),
+                "PKGBUILD_DIR": "packaging/arch",
+            }
+            res_out_link = subprocess.run(
+                ["bash", str(ARCH_BUILD_SH), "--repo-root", str(repo)],
+                env=env_link,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_out_link.returncode, 0)
+            self.assertIn("empty output directory", res_out_link.stderr)
+
+            stage_link = root / "stage-link"
+            os.symlink(stage, stage_link)
+            res_stage_link = _run_arch_build(repo, stage_link)
+            self.assertNotEqual(res_stage_link.returncode, 0)
+            self.assertIn("must be empty", res_stage_link.stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_submodule_worktree_pkgbuild_dir_refused(self) -> None:
+        pkgbuild = (
+            "pkgname=enclosing\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar')\n"
+            "sha256sums=('SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, pkgbuild)
+            # Also commit a top-level PKGBUILD in the enclosing repo.
+            (repo / "PKGBUILD").write_text(pkgbuild, encoding="utf-8")
+            subprocess.run(["git", "add", "PKGBUILD"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add root pkgbuild"], cwd=repo, check=True)
+
+            # Create a separate nested git worktree inside the enclosing repo.
+            sub_origin = root / "sub-origin"
+            sub_origin.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=sub_origin, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=sub_origin, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=sub_origin, check=True)
+            (sub_origin / "PKGBUILD").write_text(pkgbuild.replace("enclosing", "sub"), encoding="utf-8")
+            subprocess.run(["git", "add", "PKGBUILD"], cwd=sub_origin, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "sub pkgbuild"], cwd=sub_origin, check=True)
+
+            subprocess.run(
+                ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub_origin), "submod"],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(["git", "commit", "-q", "-m", "add submodule"], cwd=repo, check=True)
+
+            res = _run_arch_build(repo, root / "stage_sub", {"PKGBUILD_DIR": "submod"})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("different Git worktree", res.stderr)
 
     # Bugs caught: 0, False positives: 0
     def test_sha256sums_inline_comment_and_mixed_quoting(self) -> None:
@@ -368,6 +435,27 @@ class TestArchBuildSnapshot(unittest.TestCase):
             staged_pb = (stage / "PKGBUILD").read_text(encoding="utf-8")
             self.assertIn(f"sha256sums=('{sha}' 'SKIP') # 'SKIP'\n", staged_pb)
 
+        indexed_pb = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar' 'a')\n"
+            "sha256sums=([0]='SKIP' 'SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, indexed_pb)
+
+            stage = root / "stage"
+            res = _run_arch_build(repo, stage)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+            sha = _sha256(stage / "source.tar")
+            staged_pb = (stage / "PKGBUILD").read_text(encoding="utf-8")
+            self.assertIn(f"sha256sums=([0]='{sha}' 'SKIP')\n", staged_pb)
+
     # Bugs caught: 0, False positives: 0
     def test_arch_check_rejects_relative_symlink_escaping_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -380,9 +468,12 @@ class TestArchBuildSnapshot(unittest.TestCase):
             (ws / "packaging" / "arch").mkdir(parents=True)
             os.symlink(outside, ws / "packaging" / "arch" / "check.sh")
 
-            env = os.environ.copy()
-            env["PACKAGES_DIR"] = "dist"
-            env["CHECK_SCRIPT"] = "packaging/arch/check.sh"
+            env = {
+                "PATH": os.environ["PATH"],
+                "CONTAINER_ENGINE": "false",
+                "PACKAGES_DIR": "dist",
+                "CHECK_SCRIPT": "packaging/arch/check.sh",
+            }
             res = subprocess.run(
                 ["bash", str(ARCH_CHECK_SH)],
                 cwd=ws,
@@ -543,6 +634,34 @@ class TestNamcapIgnoreFilter(unittest.TestCase):
             res_err = self._run_filter("Error: /packages/bad.pkg.tar not package or PKGBUILD\n", ignore_file)
             self.assertNotEqual(res_err.returncode, 0)
             self.assertIn("not package or PKGBUILD", res_err.stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_source_revision_validation_crlf_and_nul_rejection(self) -> None:
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, raw, expect_ok in (
+                ("lf", (sha + "\n").encode("ascii"), True),
+                ("crlf", (sha + "\r\n").encode("ascii"), True),
+                ("bare", sha.encode("ascii"), True),
+                ("nul_split", ("a" * 20 + "\x00" + "a" * 20 + "\n").encode("ascii"), False),
+                ("double_lf", (sha + "\n\n").encode("ascii"), False),
+                ("bare_cr", (sha + "\r").encode("ascii"), False),
+                ("space_split", ("a" * 20 + " " + "a" * 20 + "\n").encode("ascii"), False),
+            ):
+                with self.subTest(case=name):
+                    rev = root / f"rev_{name}"
+                    rev.write_bytes(raw)
+                    res = subprocess.run(
+                        ["bash", str(CONTAINER_CHECK_SH), "--check-source-revision", str(rev)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if expect_ok:
+                        self.assertEqual(res.returncode, 0, msg=res.stderr)
+                    else:
+                        self.assertNotEqual(res.returncode, 0)
 
 
 if __name__ == "__main__":

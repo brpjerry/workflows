@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,12 @@ MAX_TAG_PEEL_HOPS = 4
 
 class PublishError(Exception):
     """Raised when release validation, upload, or publication fails."""
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    name: str
+    path: Path
 
 
 @dataclass(frozen=True)
@@ -101,12 +109,12 @@ def is_forbidden_asset(filename: str, *, allow_debug: bool) -> str | None:
     return None
 
 
-def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Path]:
+def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[ReleaseAsset]:
     if not files_dir.is_dir():
         raise PublishError(f"files-dir does not exist or is not a directory: {files_dir}")
 
     asset_root = files_dir.resolve()
-    seen_names: dict[str, Path] = {}
+    seen_names: dict[str, ReleaseAsset] = {}
 
     def walk_error(error: OSError) -> None:
         raise PublishError(f"Could not enumerate release assets: {error}") from error
@@ -115,22 +123,32 @@ def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Path]:
         root_path = Path(root)
         for filename in sorted(filenames):
             full_path = root_path / filename
-            if not full_path.is_file():
+            if full_path.is_symlink():
+                resolved_path = full_path.resolve()
+                if not resolved_path.is_relative_to(asset_root):
+                    raise PublishError(f"Release asset points outside files-dir: {full_path}")
+            else:
+                resolved_path = full_path.resolve()
+            try:
+                st = os.stat(resolved_path)
+            except OSError as exc:
+                raise PublishError(
+                    f"Could not stat candidate release asset {full_path}: {exc}"
+                ) from exc
+            if not stat.S_ISREG(st.st_mode):
                 continue
             if filename == "SHA256SUMS":
                 print(f"publish-release: ignoring pre-existing SHA256SUMS at {full_path}")
                 continue
-            if full_path.is_symlink() and not full_path.resolve().is_relative_to(asset_root):
-                raise PublishError(f"Release asset points outside files-dir: {full_path}")
             reason = is_forbidden_asset(filename, allow_debug=allow_debug)
             if reason is not None:
                 raise PublishError(f"Forbidden release asset {filename!r}: {reason}")
             if filename in seen_names:
                 raise PublishError(
                     f"Duplicate release asset basename {filename!r}: "
-                    f"{seen_names[filename]} and {full_path}"
+                    f"{seen_names[filename].path} and {resolved_path}"
                 )
-            seen_names[filename] = full_path
+            seen_names[filename] = ReleaseAsset(name=filename, path=resolved_path)
 
     if not seen_names:
         raise PublishError(f"No release asset files found under {files_dir}")
@@ -139,15 +157,15 @@ def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Path]:
 
 
 def write_unified_sha256sums(
-    asset_paths: list[Path], commit: str, out_dir: Path
+    assets: list[ReleaseAsset], commit: str, out_dir: Path
 ) -> tuple[Path, dict[str, str]]:
     digests: dict[str, str] = {}
     lines: list[str] = []
 
-    for path in sorted(asset_paths, key=lambda p: p.name):
-        file_sha = sha256_file(path)
-        digests[path.name] = file_sha
-        lines.append(f"{file_sha}  {path.name}\n")
+    for asset in sorted(assets, key=lambda a: a.name):
+        file_sha = sha256_file(asset.path)
+        digests[asset.name] = file_sha
+        lines.append(f"{file_sha}  {asset.name}\n")
 
     lines.append(f"# commit: {commit}\n")
     sums_path = out_dir / "SHA256SUMS"
@@ -283,11 +301,22 @@ def publish_release(
     if config.notes_file is not None and not config.notes_file.is_file():
         raise PublishError(f"notes-file not found: {config.notes_file}")
 
-    asset_paths = collect_release_files(config.files_dir, allow_debug=config.allow_debug)
+    collected_assets = collect_release_files(config.files_dir, allow_debug=config.allow_debug)
 
     with tempfile.TemporaryDirectory(prefix="publish-release-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        staged_assets: list[ReleaseAsset] = []
+        for asset in collected_assets:
+            if asset.path.name == asset.name:
+                staged_assets.append(asset)
+            else:
+                # Preserve intended basename for in-tree symlinks without reopening the symlink.
+                aliased = tmp_root / asset.name
+                shutil.copyfile(asset.path, aliased)
+                staged_assets.append(ReleaseAsset(name=asset.name, path=aliased))
+
         sums_path, expected_digests = write_unified_sha256sums(
-            asset_paths, config.commit, Path(tmp_dir)
+            staged_assets, config.commit, tmp_root
         )
 
         # Verify remote tag points to the exact expected commit before mutating releases.
@@ -381,7 +410,7 @@ def publish_release(
         if not isinstance(release_id, int):
             raise PublishError(f"Draft release missing integer id: {draft!r}")
 
-        upload_files = [str(path) for path in asset_paths] + [str(sums_path)]
+        upload_files = [str(asset.path) for asset in staged_assets] + [str(sums_path)]
         print(
             f"publish-release: uploading {len(upload_files)} asset(s) to draft id={release_id}"
         )
@@ -472,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             tag=args.tag.strip(),
             commit=args.commit.strip(),
             title=args.title.strip(),
-            files_dir=Path(args.files_dir.strip()),
+            files_dir=Path(args.files_dir),
             notes_file=notes_path,
             prerelease=parse_bool(args.prerelease, default=False),
             draft_only=parse_bool(args.draft_only, default=False),

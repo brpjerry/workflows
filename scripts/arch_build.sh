@@ -122,7 +122,7 @@ trap cleanup EXIT
 
 if [[ -n "$STAGING_DIR_ARG" ]]; then
   mkdir -p "$STAGING_DIR_ARG"
-  STAGING_DIR="$(cd "$STAGING_DIR_ARG" && pwd)"
+  STAGING_DIR="$(cd "$STAGING_DIR_ARG" && pwd -P)"
   first_entry="$(find "$STAGING_DIR" -mindepth 1 -maxdepth 1 -printf x -quit)"
   [[ -z "$first_entry" ]] || fail "Staging directory must be empty: ${STAGING_DIR}"
 else
@@ -142,7 +142,8 @@ stage_pkgbuild_files() {
   [[ -d "$src_dir" ]] || fail "PKGBUILD directory not found: ${src_dir}"
   repo_real="$(cd "$REPO_ROOT" && pwd -P)"
   src_real="$(realpath -m -- "$src_dir")"
-  [[ "$src_real" == "$repo_real" || "$src_real" == "$repo_real/"* ]] || fail "PKGBUILD directory escapes repository: ${src_dir}"
+  [[ "$src_real" == "$repo_real" || "$src_real" == "${repo_real%/}/"* ]] || fail "PKGBUILD directory escapes repository: ${src_dir}"
+  [[ "$(git -C "$src_real" rev-parse --show-toplevel)" == "$repo_real" ]] || fail "PKGBUILD directory belongs to a different Git worktree: ${src_dir}"
 
   prefix="$(git -C "$src_real" rev-parse --show-prefix)"
   git -C "$REPO_ROOT" ls-tree -z "${COMMIT}:${prefix%/}" > "${WORK_ROOT}/recipe-tree" || fail "Could not read committed recipe tree for ${src_dir}"
@@ -219,7 +220,7 @@ replace_first_skip_sha256() {
 
       entries = code
       sub(/\).*/, ")", entries)
-      if (in_sums && !replaced && match(entries, /(^|[(\t ])(SKIP|"SKIP"|\047SKIP\047)([)\t ]|$)/)) {
+      if (in_sums && !replaced && match(entries, /(^|[(\t ]|\[0\]=)(SKIP|"SKIP"|\047SKIP\047)([)\t ]|$)/)) {
         pre = substr($0, 1, RSTART - 1)
         token = substr($0, RSTART, RLENGTH)
         post = substr($0, RSTART + RLENGTH)
@@ -428,7 +429,7 @@ if [[ "$SNAPSHOT_ONLY" == "true" ]]; then
 fi
 
 mkdir -p "$OUTPUT_DIR"
-OUTPUT_ABS="$(cd "$OUTPUT_DIR" && pwd)"
+OUTPUT_ABS="$(cd "$OUTPUT_DIR" && pwd -P)"
 first_output="$(find "$OUTPUT_ABS" -mindepth 1 -maxdepth 1 -printf x -quit)"
 [[ -z "$first_output" ]] || fail "Use an empty output directory for each build: ${OUTPUT_ABS}"
 

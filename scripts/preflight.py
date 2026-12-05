@@ -197,7 +197,9 @@ def resolve_format(path: Path, fmt: str) -> str:
 
 def _unquote_shell_value(raw: str) -> str:
     match = re.fullmatch(
-        r"""(?:'([^']*)'|"([^"\\]*)"|([^\s'"\\]*))(?:[ \t]+#.*)?""", raw.strip()
+        r"""(?:'([^']*)'|"([^"\\]*)"|([^\s;'"\\]*))"""
+        r"(?:[ \t]*;(?:[ \t]*#.*)?|[ \t]+#.*)?",
+        raw.strip(),
     )
     if not match:
         raise PreflightError(f"Expected a simple static PKGBUILD value: {raw!r}")
@@ -228,7 +230,7 @@ def _parse_pkgbuild(path: Path) -> ParsedVersion:
 
 
 def _strip_cmake_comments(text: str) -> str:
-    tokens = re.compile(r'"(?:\\.|[^"\\])*"|#\[(=*)\[.*?\]\1\]|#[^\n]*', re.DOTALL)
+    tokens = re.compile(r'\\.|"(?:\\.|[^"\\])*"|#?\[(=*)\[.*?\]\1\]|#[^\n]*', re.DOTALL)
     return tokens.sub(lambda m: " " if m.group().startswith("#") else m.group(), text)
 
 
@@ -421,6 +423,10 @@ def verify_versions_in_sync(parsed_versions: list[ParsedVersion]) -> str:
     concrete = [pv for pv in parsed_versions if not pv.templated]
     if not concrete:
         raise PreflightError("All specified version files are templated; cannot check version sync")
+
+    pkgvers = {pv.version for pv in concrete if pv.resolved_format == "pkgbuild"}
+    if len(pkgvers) > 1:
+        raise PreflightError(f"Version mismatch across PKGBUILDs: {sorted(pkgvers)}")
 
     # Prefer an upstream non-pkgbuild, non-pyproject manifest as the canonical version reference.
     ref = next(

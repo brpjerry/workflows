@@ -35,16 +35,44 @@ validate_bool "CHECK_LICENSE" "$CHECK_LICENSE"
 validate_bool "CHECK_SOURCE_REVISION" "$CHECK_SOURCE_REVISION"
 
 workspace="$(pwd -P)"
-input_paths=("$PACKAGES_DIR" "$CHECK_FILES_DIR" "$NAMCAP_IGNORE" packaging/arch/aur-depends)
-[[ "$CHECK_SCRIPT" == "none" ]] || input_paths+=("$CHECK_SCRIPT")
-for input_path in "${input_paths[@]}"; do
-  [[ -n "$input_path" && "$input_path" != /* ]] || continue
-  resolved="$(realpath -m -- "$input_path")"
-  [[ "$resolved" == "$workspace" || "$resolved" == "$workspace/"* ]] || fail "Relative input leaves the workspace: ${input_path}"
-done
 
-[[ -d "$PACKAGES_DIR" ]] || fail "PACKAGES_DIR does not exist: ${PACKAGES_DIR}"
-PACKAGES_ABS="$(cd "$PACKAGES_DIR" && pwd)"
+resolve_input_path() {
+  local raw="$1"
+  local resolved
+  resolved="$(realpath -m -- "$raw")"
+  if [[ "$raw" != /* ]]; then
+    [[ "$resolved" == "$workspace" || "$resolved" == "${workspace%/}/"* ]] || fail "Relative input leaves the workspace: ${raw}"
+  fi
+  printf '%s\n' "$resolved"
+}
+
+PACKAGES_ABS="$(resolve_input_path "$PACKAGES_DIR")"
+[[ -d "$PACKAGES_ABS" ]] || fail "PACKAGES_DIR does not exist: ${PACKAGES_DIR}"
+
+AUR_DEPENDS_ABS="$(resolve_input_path "packaging/arch/aur-depends")"
+
+NAMCAP_IGNORE_ABS=""
+if [[ -n "$NAMCAP_IGNORE" ]]; then
+  NAMCAP_IGNORE_ABS="$(resolve_input_path "$NAMCAP_IGNORE")"
+fi
+
+CHECK_SCRIPT_ABS=""
+if [[ -n "$CHECK_SCRIPT" && "$CHECK_SCRIPT" != "none" ]]; then
+  CHECK_SCRIPT_RESOLVED="$(resolve_input_path "$CHECK_SCRIPT")"
+  if [[ -f "$CHECK_SCRIPT_RESOLVED" ]]; then
+    CHECK_SCRIPT_ABS="$CHECK_SCRIPT_RESOLVED"
+  elif [[ "$CHECK_SCRIPT" != "packaging/arch/check.sh" ]]; then
+    fail "Explicit CHECK_SCRIPT file not found: ${CHECK_SCRIPT}"
+  else
+    echo "arch-check: default check script '${CHECK_SCRIPT}' not found; skipping custom check script"
+  fi
+fi
+
+CHECK_FILES_ABS=""
+if [[ -n "$CHECK_FILES_DIR" ]]; then
+  CHECK_FILES_ABS="$(resolve_input_path "$CHECK_FILES_DIR")"
+  [[ -d "$CHECK_FILES_ABS" ]] || fail "CHECK_FILES_DIR does not exist: ${CHECK_FILES_DIR}"
+fi
 
 WORK_ROOT="$(mktemp -d)"
 cleanup() {
@@ -75,8 +103,8 @@ if [[ -n "$ASSUME_INSTALLED" ]]; then
   append_assume_entries <<< "$ASSUME_INSTALLED"
 fi
 
-if [[ -f "packaging/arch/aur-depends" ]]; then
-  append_assume_entries < "packaging/arch/aur-depends"
+if [[ -f "$AUR_DEPENDS_ABS" ]]; then
+  append_assume_entries < "$AUR_DEPENDS_ABS"
 fi
 
 if [[ -s "$ASSUME_FILE" ]]; then
@@ -84,29 +112,12 @@ if [[ -s "$ASSUME_FILE" ]]; then
 fi
 
 # Copy namcap-ignore file into config if present.
-if [[ -n "$NAMCAP_IGNORE" ]]; then
-  if [[ -f "$NAMCAP_IGNORE" ]]; then
-    cp "$NAMCAP_IGNORE" "${CONFIG_DIR}/namcap-ignore.txt"
+if [[ -n "$NAMCAP_IGNORE_ABS" ]]; then
+  if [[ -f "$NAMCAP_IGNORE_ABS" ]]; then
+    cp "$NAMCAP_IGNORE_ABS" "${CONFIG_DIR}/namcap-ignore.txt"
   elif [[ "$NAMCAP_IGNORE" != "packaging/arch/namcap-ignore.txt" ]]; then
     fail "Explicit NAMCAP_IGNORE file not found: ${NAMCAP_IGNORE}"
   fi
-fi
-
-CHECK_SCRIPT_ABS=""
-if [[ -n "$CHECK_SCRIPT" && "$CHECK_SCRIPT" != "none" ]]; then
-  if [[ -f "$CHECK_SCRIPT" ]]; then
-    CHECK_SCRIPT_ABS="$(cd "$(dirname "$CHECK_SCRIPT")" && pwd)/$(basename "$CHECK_SCRIPT")"
-  elif [[ "$CHECK_SCRIPT" != "packaging/arch/check.sh" ]]; then
-    fail "Explicit CHECK_SCRIPT file not found: ${CHECK_SCRIPT}"
-  else
-    echo "arch-check: default check script '${CHECK_SCRIPT}' not found; skipping custom check script"
-  fi
-fi
-
-CHECK_FILES_ABS=""
-if [[ -n "$CHECK_FILES_DIR" ]]; then
-  [[ -d "$CHECK_FILES_DIR" ]] || fail "CHECK_FILES_DIR does not exist: ${CHECK_FILES_DIR}"
-  CHECK_FILES_ABS="$(cd "$CHECK_FILES_DIR" && pwd)"
 fi
 
 if [[ -z "$CONTAINER_ENGINE" ]]; then
