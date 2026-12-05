@@ -1,0 +1,23 @@
+pkgname=hello-pkg
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Minimal Arch Linux test fixture package for workflows CI'
+arch=('any')
+url='https://github.com/brpjerry/workflows'
+license=('MIT')
+depends=('bash')
+options=(!debug)
+source=('source.tar')
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 \
+    "${srcdir}/source/tests/fixtures/hello-pkg/hello.sh" \
+    "${pkgdir}/usr/bin/hello-pkg"
+  install -Dm644 \
+    "${srcdir}/source/tests/fixtures/hello-pkg/LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 \
+    "${srcdir}/source/.source-revision" \
+    "${pkgdir}/usr/share/doc/${pkgname}/source-revision"
+}

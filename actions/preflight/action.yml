@@ -1,0 +1,79 @@
+name: Release Preflight
+description: Validate release tags, version manifests, static PKGBUILDs, and release notes.
+
+inputs:
+  tag:
+    description: Release tag (for example, v1.2.3, v1.2.3-2, or v1.2.3-rc.1).
+    required: true
+  manifest-path:
+    description: Optional path to the primary version manifest file.
+    required: false
+    default: ''
+  manifest-format:
+    description: Manifest format (auto, cargo-workspace, cargo-package, pyproject, pkgbuild, cmake-mv, package-json, tauri-conf, plain).
+    required: false
+    default: 'auto'
+  pkgbuild-path:
+    description: Optional path to a static PKGBUILD to verify pkgver and pkgrel.
+    required: false
+    default: ''
+  extra-version-files:
+    description: Optional newline-separated <format>:<path> entries to verify version alignment.
+    required: false
+    default: ''
+  notes-dir:
+    description: Directory checked for <notes-dir>/<tag>.md release notes.
+    required: false
+    default: 'release-notes'
+  require-notes:
+    description: Fail if <notes-dir>/<tag>.md is missing.
+    required: false
+    default: 'false'
+  allow-pkgrel-override:
+    description: Allow PKGBUILD pkgrel=1 on Arch-only rebuild tags (vX.Y.Z-N) when arch-build stamps pkgrel.
+    required: false
+    default: 'false'
+
+outputs:
+  tag:
+    description: Validated release tag.
+    value: ${{ steps.preflight.outputs.tag }}
+  commit:
+    description: Full 40-character HEAD commit SHA.
+    value: ${{ steps.preflight.outputs.commit }}
+  version:
+    description: Upstream version without leading v or Arch -pkgrel suffix.
+    value: ${{ steps.preflight.outputs.version }}
+  pkgver:
+    description: Pacman-safe pkgver derived from the release tag.
+    value: ${{ steps.preflight.outputs.pkgver }}
+  pkgrel:
+    description: Arch Linux pkgrel derived from the release tag.
+    value: ${{ steps.preflight.outputs.pkgrel }}
+  arch-only:
+    description: Whether the tag represents an Arch-only pkgrel rebuild (true or false).
+    value: ${{ steps.preflight.outputs.arch-only }}
+  prerelease:
+    description: Whether the tag represents a prerelease (true or false).
+    value: ${{ steps.preflight.outputs.prerelease }}
+  notes-file:
+    description: Path to <notes-dir>/<tag>.md if present, otherwise empty string.
+    value: ${{ steps.preflight.outputs.notes-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run preflight validation
+      id: preflight
+      shell: bash
+      env:
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
+        INPUT_MANIFEST_FORMAT: ${{ inputs.manifest-format }}
+        INPUT_PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}
+        INPUT_EXTRA_VERSION_FILES: ${{ inputs.extra-version-files }}
+        INPUT_NOTES_DIR: ${{ inputs.notes-dir }}
+        INPUT_REQUIRE_NOTES: ${{ inputs.require-notes }}
+        INPUT_ALLOW_PKGREL_OVERRIDE: ${{ inputs.allow-pkgrel-override }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/../../scripts/preflight.py"
