@@ -123,12 +123,28 @@ def collect_release_files(files_dir: Path, *, allow_debug: bool) -> list[Release
         root_path = Path(root)
         for filename in sorted(filenames):
             full_path = root_path / filename
-            if full_path.is_symlink():
-                resolved_path = full_path.resolve()
+            try:
+                lst = os.lstat(full_path)
+            except OSError as exc:
+                raise PublishError(
+                    f"Could not stat candidate release asset {full_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(lst.st_mode):
+                try:
+                    resolved_path = full_path.resolve()
+                except OSError as exc:
+                    raise PublishError(
+                        f"Could not resolve candidate release asset {full_path}: {exc}"
+                    ) from exc
                 if not resolved_path.is_relative_to(asset_root):
                     raise PublishError(f"Release asset points outside files-dir: {full_path}")
             else:
-                resolved_path = full_path.resolve()
+                try:
+                    resolved_path = full_path.resolve()
+                except OSError as exc:
+                    raise PublishError(
+                        f"Could not resolve candidate release asset {full_path}: {exc}"
+                    ) from exc
             try:
                 st = os.stat(resolved_path)
             except OSError as exc:

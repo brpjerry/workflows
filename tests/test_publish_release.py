@@ -576,7 +576,7 @@ class TestPublishRelease(unittest.TestCase):
             self.assertIn("alias.tar.zst", fake.uploaded_contents)
             self.assertIn("pkg.tar.zst", fake.uploaded_contents)
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 1, False positives: 0
     def test_unstatable_file_in_readable_dir_fails_collection(self) -> None:
         if os.geteuid() == 0:
             self.skipTest("chmod 0444 does not block root stat")
