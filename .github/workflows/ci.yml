@@ -82,6 +82,7 @@ jobs:
           OUT_PKGREL: ${{ steps.preflight.outputs.pkgrel }}
           OUT_ARCH_ONLY: ${{ steps.preflight.outputs.arch-only }}
           OUT_PRERELEASE: ${{ steps.preflight.outputs.prerelease }}
+          OUT_SKIP_CI: ${{ steps.preflight.outputs.skip-ci }}
           OUT_NOTES_FILE: ${{ steps.preflight.outputs.notes-file }}
         run: |
           set -euo pipefail
@@ -92,7 +93,23 @@ jobs:
           [[ "$OUT_PKGREL" == "1" ]]
           [[ "$OUT_ARCH_ONLY" == "false" ]]
           [[ "$OUT_PRERELEASE" == "false" ]]
+          [[ "$OUT_SKIP_CI" == "true" ]]
           [[ -z "$OUT_NOTES_FILE" ]]
+
+      - name: Run preflight action with force-ci override
+        id: preflight-force-ci
+        uses: ./actions/preflight
+        with:
+          tag: v0.1.0
+          pkgbuild-path: tests/fixtures/hello-pkg/PKGBUILD
+          force-ci: 'true'
+
+      - name: Verify force-ci override output
+        env:
+          OUT_SKIP_CI: ${{ steps.preflight-force-ci.outputs.skip-ci }}
+        run: |
+          set -euo pipefail
+          [[ "$OUT_SKIP_CI" == "false" ]]
 
       - name: Build fixture Arch package (archive mode)
         uses: ./actions/arch-build

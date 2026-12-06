@@ -62,6 +62,7 @@ class ParsedTag:
     pkgrel: str
     arch_only: bool
     prerelease: bool
+    skip_ci: bool
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,15 @@ def parse_bool(value: str | bool | None, default: bool = False) -> bool:
     raise PreflightError(f"Invalid boolean value: {value!r}")
 
 
+def _should_skip_ci(ver: str, *, arch_only: bool, prerelease: bool) -> bool:
+    if arch_only:
+        return True
+    if prerelease:
+        return False
+    parts = [int(part) for part in ver.split(".")]
+    return any(part > 0 for part in parts[1:])
+
+
 def parse_tag(tag: str) -> ParsedTag:
     if not tag or any(ch in tag for ch in ("\n", "\r")):
         raise PreflightError(f"Invalid release tag {tag!r}: tag must be a non-empty single line")
@@ -100,6 +110,7 @@ def parse_tag(tag: str) -> ParsedTag:
             pkgrel="1",
             arch_only=False,
             prerelease=False,
+            skip_ci=_should_skip_ci(ver, arch_only=False, prerelease=False),
         )
 
     invalid_rel = INVALID_REBUILD_PKGREL_RE.match(tag)
@@ -121,6 +132,7 @@ def parse_tag(tag: str) -> ParsedTag:
             pkgrel=pkgrel,
             arch_only=True,
             prerelease=False,
+            skip_ci=_should_skip_ci(ver, arch_only=True, prerelease=False),
         )
 
     match = PRERELEASE_TAG_RE.match(tag)
@@ -134,6 +146,7 @@ def parse_tag(tag: str) -> ParsedTag:
             pkgrel="1",
             arch_only=False,
             prerelease=True,
+            skip_ci=_should_skip_ci(ver, arch_only=False, prerelease=True),
         )
 
     raise PreflightError(
@@ -536,6 +549,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("INPUT_ALLOW_PKGREL_OVERRIDE", "false"),
     )
     parser.add_argument(
+        "--force-ci",
+        default=os.environ.get("INPUT_FORCE_CI", "false"),
+        help="Force skip-ci=false even on minor, patch, or Arch-only rebuild tags.",
+    )
+    parser.add_argument(
         "--check-sync",
         action="store_true",
         default=os.environ.get("INPUT_CHECK_SYNC", ""),
@@ -558,6 +576,7 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
     repo_root = Path(args.repo_root).resolve()
     require_notes = parse_bool(args.require_notes, default=False)
     allow_pkgrel_override = parse_bool(args.allow_pkgrel_override, default=False)
+    force_ci = parse_bool(args.force_ci, default=False)
     check_sync = parse_bool(args.check_sync, default=False)
 
     parsed_sources: list[tuple[ParsedVersion, bool]] = []
@@ -606,6 +625,8 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
 
     notes_file = resolve_notes_file(args.notes_dir.strip(), parsed_tag.tag, require_notes, repo_root)
 
+    skip_ci = False if force_ci else parsed_tag.skip_ci
+
     outputs = {
         "tag": parsed_tag.tag,
         "commit": commit,
@@ -614,6 +635,7 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
         "pkgrel": parsed_tag.pkgrel,
         "arch-only": "true" if parsed_tag.arch_only else "false",
         "prerelease": "true" if parsed_tag.prerelease else "false",
+        "skip-ci": "true" if skip_ci else "false",
         "notes-file": notes_file,
     }
     write_github_outputs(outputs, args.github_output or None)
@@ -622,7 +644,7 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
         f"preflight: OK tag={outputs['tag']} version={outputs['version']} "
         f"pkgver={outputs['pkgver']} pkgrel={outputs['pkgrel']} "
         f"arch-only={outputs['arch-only']} prerelease={outputs['prerelease']} "
-        f"commit={outputs['commit'][:12]}"
+        f"skip-ci={outputs['skip-ci']} commit={outputs['commit'][:12]}"
     )
     return outputs
 
