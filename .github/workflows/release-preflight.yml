@@ -53,6 +53,16 @@ on:
         type: boolean
         required: false
         default: false
+      require-ci-passed:
+        description: Gate release on passed CI on the commit or its merged PR (auto gates whenever skip-ci is true; true always gates; false disables).
+        type: string
+        required: false
+        default: 'auto'
+      ci-workflow:
+        description: Repo-relative CI workflow path verified when require-ci-passed is active.
+        type: string
+        required: false
+        default: '.github/workflows/ci.yml'
     outputs:
       tag:
         description: Validated release tag.
@@ -84,6 +94,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
   preflight:
@@ -157,6 +169,10 @@ jobs:
           INPUT_REQUIRE_NOTES: ${{ inputs.require-notes }}
           INPUT_ALLOW_PKGREL_OVERRIDE: ${{ inputs.allow-pkgrel-override }}
           INPUT_FORCE_CI: ${{ inputs.force-ci }}
+          INPUT_REQUIRE_CI_PASSED: ${{ inputs.require-ci-passed }}
+          INPUT_CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/preflight.py"
 

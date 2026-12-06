@@ -42,6 +42,10 @@ jobs:
     name: E2E Arch Preflight and Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     needs:
       - lint-and-test
     steps:
@@ -110,6 +114,36 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$OUT_SKIP_CI" == "false" ]]
+
+      - name: Verify live PR/commit CI gate with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "scripts")
+          import preflight
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          merged_sha = "b0e216e847ffbee3e994bab7638e86550e9c9b41"
+
+          # 1. Exercise direct-commit CI lookup with real GITHUB_TOKEN.
+          msg = preflight.verify_ci_passed(repo, merged_sha, ".github/workflows/ci.yml")
+          print("Live direct CI gate OK:", msg)
+
+          # 2. Exercise merged-PR lookup + pull_request runs lookup with real GITHUB_TOKEN.
+          def skip_direct(args):
+              if "/actions/workflows/" in args[1]:
+                  return json.dumps([{"workflow_runs": []}])
+              return preflight.default_gh_runner(args)
+
+          pr_msg = preflight.verify_ci_passed(
+              repo, merged_sha, ".github/workflows/ci.yml", gh_runner=skip_direct
+          )
+          print("Live merged-PR CI gate OK:", pr_msg)
+          assert "PR #3" in pr_msg
+          PY
 
       - name: Build fixture Arch package (archive mode)
         uses: ./actions/arch-build
