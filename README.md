@@ -14,8 +14,8 @@ uses: brpjerry/workflows/actions/<action>@<40-char-commit-sha>
 
 Each reusable workflow fetches its scripts from `job.workflow_repository` at `job.workflow_sha` into `${{ runner.temp }}`. The toolkit repository must allow anonymous HTTPS fetches. Consumers pin the toolkit once in `uses:`.
 
-- **`.github/workflows/arch-package.yml`**: Checks out the caller repo, optionally runs version-sync (`preflight.py --check-sync`), lints `check-script` with `shellcheck`, optionally derives a CI snapshot `pkgver`, runs `arch_build.sh` and `arch_check.sh`, and uploads `.pkg.tar.zst` packages (plus optional CI `SHA256SUMS` and separate extra artifacts). Emits `outputs.commit`.
-- **`.github/workflows/release-preflight.yml`**: Checks out the triggering tag commit (`github.sha` on tag push, `refs/tags/<dispatch-tag>` on `workflow_dispatch`), validates tag/manifest/PKGBUILD/notes via `preflight.py`, optionally rejects Arch-only rebuild tags (`reject-arch-only: true`) or forces full CI (`force-ci: true`), and emits `tag`, `commit`, `version`, `pkgver`, `pkgrel`, `arch-only`, `prerelease`, `skip-ci`, and `notes-file`.
+- **`.github/workflows/arch-package.yml`**: Checks out the caller repo, optionally runs version-sync (`preflight.py --check-sync`), lints `check-script` with `shellcheck`, optionally derives a CI snapshot `pkgver`, runs `arch_build.sh` (supporting `nocheck: true` to pass `--nocheck` to `makepkg`) and `arch_check.sh`, and uploads `.pkg.tar.zst` packages (plus optional CI `SHA256SUMS` and separate extra artifacts). Emits `outputs.commit`.
+- **`.github/workflows/release-preflight.yml`**: Checks out the triggering tag commit (`github.sha` on tag push, `refs/tags/<dispatch-tag>` on `workflow_dispatch`), validates tag/manifest/PKGBUILD/notes via `preflight.py`, optionally rejects Arch-only rebuild tags (`reject-arch-only: true`) or forces full CI (`force-ci: true`), gates `skip-ci=true` releases by default (`require-ci-passed: 'auto'`) on a passing CI run on the tagged commit or the merged PR that produced it (requires `actions: read` and `pull-requests: read` permissions on the calling workflow), and emits `tag`, `commit`, `version`, `pkgver`, `pkgrel`, `arch-only`, `prerelease`, `skip-ci`, and `notes-file`.
 - **`.github/workflows/release-publish.yml`** downloads artifacts matching `artifact-pattern` (default `release-*`) into separate directories under `${{ runner.temp }}/release-assets`. It serializes publication per tag and can leave a verified draft. Grant `contents: write` to the calling job.
 
 ## Actions
@@ -45,6 +45,8 @@ Validates release tags, checks version alignment across project manifests and st
 - `require-notes` (default `'false'`): Fail if `<notes-dir>/<tag>.md` is missing or empty.
 - `allow-pkgrel-override` (default `'false'`): Permit `pkgrel=1` in static `PKGBUILD` on Arch-only rebuild tags `vX.Y.Z-N` when `arch-build` stamps `pkgrel`.
 - `force-ci` (default `'false'`): Force `skip-ci=false` even on minor, patch, or Arch-only rebuild tags.
+- `require-ci-passed` (default `'false'` in the composite action, `'auto'` in `release-preflight.yml`): Verify `ci-workflow` passed on the tagged commit or the merged PR (`merge_commit_sha == commit`) that produced it. `'auto'` enforces the gate whenever `skip-ci` is `'true'`, `'true'` always enforces it, and `'false'` disables it.
+- `ci-workflow` (default `'.github/workflows/ci.yml'`): Repo-relative workflow path required by `require-ci-passed`.
 
 **Outputs**
 `tag`, `commit`, `version`, `pkgver`, `pkgrel`, `arch-only`, `prerelease`, `skip-ci`, `notes-file`. (`skip-ci` is `'true'` for minor/patch releases where any component after the major number is non-zero and for Arch-only `-pkgrel` rebuilds, and `'false'` for major `vX.0.0` releases, prereleases, or whenever `force-ci` is `'true'`.)
@@ -76,6 +78,7 @@ Builds Arch Linux `.pkg.tar.zst` packages inside `docker.io/library/archlinux:ba
 - Direct recipe staging copies Git blob contents. For Git LFS sidecars, those contents are pointer files. Use `prepare-cmd` to materialize and verify the referenced objects in `/build` before packaging.
 - Excludes dependencies listed in the `aur-depends` input, `<pkgbuild-dir>/aur-depends`, or the prepared `/build/aur-depends` file when resolving repository dependencies.
 - Refuses `*-debug-*.pkg.tar.zst` packages unless `allow-debug: 'true'`.
+- Supports `nocheck: 'true'` to pass `--nocheck` to `makepkg` (skipping `check()` and `checkdepends` installation).
 - Verifies `.PKGINFO` `pkgver` against `pkgver`/`pkgrel` inputs when supplied.
 
 **Example**

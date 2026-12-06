@@ -42,6 +42,18 @@ inputs:
     description: Force skip-ci=false even on minor, patch, or Arch-only rebuild tags (true or false).
     required: false
     default: 'false'
+  require-ci-passed:
+    description: Require CI to have passed on the commit or its merged PR (auto, true, or false).
+    required: false
+    default: 'false'
+  ci-workflow:
+    description: Repo-relative CI workflow path verified when require-ci-passed is active.
+    required: false
+    default: '.github/workflows/ci.yml'
+  github-token:
+    description: GitHub token with actions:read and pull-requests:read when require-ci-passed is active.
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   tag:
@@ -89,5 +101,9 @@ runs:
         INPUT_REQUIRE_NOTES: ${{ inputs.require-notes }}
         INPUT_ALLOW_PKGREL_OVERRIDE: ${{ inputs.allow-pkgrel-override }}
         INPUT_FORCE_CI: ${{ inputs.force-ci }}
+        INPUT_REQUIRE_CI_PASSED: ${{ inputs.require-ci-passed }}
+        INPUT_CI_WORKFLOW: ${{ inputs.ci-workflow }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
       run: |
         python3 "$GITHUB_ACTION_PATH/../../scripts/preflight.py"

@@ -18,6 +18,7 @@ EXPORT_PATHS="${EXPORT_PATHS:-}"
 FREE_DISK_SPACE="${FREE_DISK_SPACE:-false}"
 IMAGE="${IMAGE:-docker.io/library/archlinux:base}"
 ALLOW_DEBUG="${ALLOW_DEBUG:-false}"
+NOCHECK="${NOCHECK:-false}"
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-}"
 
 SNAPSHOT_ONLY="false"
@@ -76,6 +77,7 @@ validate_bool() {
 
 validate_bool "FREE_DISK_SPACE" "$FREE_DISK_SPACE"
 validate_bool "ALLOW_DEBUG" "$ALLOW_DEBUG"
+validate_bool "NOCHECK" "$NOCHECK"
 
 case "$SOURCE_MODE" in
   archive|prepare|git-local) ;;
@@ -478,6 +480,7 @@ run_args=(
   -e "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
   -e "SOURCE_REVISION=${COMMIT}"
   -e "ALLOW_DEBUG=${ALLOW_DEBUG}"
+  -e "NOCHECK=${NOCHECK}"
   -e "CHOWN_OUTPUT=${CHOWN_OUTPUT}"
   -e "HOST_UID=$(id -u)"
   -e "HOST_GID=$(id -g)"

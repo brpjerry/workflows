@@ -15,8 +15,10 @@ import re
 import subprocess
 import sys
 import tomllib
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable
 
 NORMAL_TAG_RE = re.compile(r"^v(?P<ver>[0-9]+(?:\.[0-9]+)*)\Z")
 ARCH_REBUILD_TAG_RE = re.compile(
@@ -34,6 +36,12 @@ SEMVER_PRERELEASE_RE = re.compile(
 TEMPLATE_VALUE_RE = re.compile(r"^@[A-Z0-9_]+@\Z")
 SHELL_DEFAULT_INT_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-([0-9]+)\}\Z")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+CI_WORKFLOW_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9_.-]+\.(?:yml|yaml)\Z")
+FAILED_CI_CONCLUSIONS = frozenset({"failure", "timed_out", "action_required", "startup_failure"})
+OK_PR_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+
+GhRunner = Callable[[list[str]], str]
 
 VALID_FORMATS = frozenset(
     {
@@ -87,13 +95,220 @@ def parse_bool(value: str | bool | None, default: bool = False) -> bool:
     raise PreflightError(f"Invalid boolean value: {value!r}")
 
 
+def parse_require_ci_mode(value: str | None) -> str:
+    if value is None or value.strip() == "":
+        return "false"
+    lowered = value.strip().lower()
+    if lowered == "auto":
+        return "auto"
+    if lowered in {"1", "true", "yes", "on"}:
+        return "true"
+    if lowered in {"0", "false", "no", "off"}:
+        return "false"
+    raise PreflightError(
+        f"Invalid require-ci-passed value: {value!r} (expected auto, true, or false)"
+    )
+
+
+def default_gh_runner(args: list[str]) -> str:
+    cmd = ["gh", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        stderr = proc.stderr.strip() or proc.stdout.strip()
+        raise PreflightError(f"Command {' '.join(cmd)} failed (exit {proc.returncode}): {stderr}")
+    return proc.stdout
+
+
+def _gh_api_json(runner: GhRunner, endpoint: str, extra_args: list[str] | None = None) -> Any:
+    args = ["api", endpoint]
+    if extra_args:
+        args.extend(extra_args)
+    raw = runner(args)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise PreflightError(f"Failed to parse JSON from gh api {endpoint}: {exc}") from exc
+
+
+def _flatten_workflow_runs(data: Any) -> list[dict[str, Any]]:
+    runs: list[dict[str, Any]] = []
+    pages = data if isinstance(data, list) else [data]
+    for page in pages:
+        if isinstance(page, dict):
+            page_runs = page.get("workflow_runs")
+            if isinstance(page_runs, list):
+                runs.extend(r for r in page_runs if isinstance(r, dict))
+        elif isinstance(page, list):
+            runs.extend(r for r in page if isinstance(r, dict))
+    return runs
+
+
+def _flatten_pulls(data: Any) -> list[dict[str, Any]]:
+    pulls: list[dict[str, Any]] = []
+    if not isinstance(data, list):
+        raise PreflightError(f"Unexpected commit pulls response type: {type(data).__name__}")
+    for item in data:
+        if isinstance(item, list):
+            pulls.extend(pr for pr in item if isinstance(pr, dict))
+        elif isinstance(item, dict):
+            pulls.append(item)
+    return pulls
+
+
+def _latest_run(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not runs:
+        return None
+    return max(runs, key=lambda r: (int(r.get("run_number") or 0), int(r.get("id") or 0)))
+
+
+def verify_ci_passed(
+    repo: str,
+    commit: str,
+    ci_workflow: str = ".github/workflows/ci.yml",
+    *,
+    gh_runner: GhRunner = default_gh_runner,
+) -> str:
+    """Verify CI passed on the tagged commit directly or on the merged PR that created it."""
+    if not REPO_SLUG_RE.match(repo):
+        raise PreflightError(f"Invalid repository {repo!r} for CI status check (expected owner/name)")
+    if not COMMIT_SHA_RE.match(commit):
+        raise PreflightError(f"Invalid commit SHA {commit!r} for CI status check")
+    if not CI_WORKFLOW_RE.match(ci_workflow):
+        raise PreflightError(
+            f"Invalid ci-workflow path {ci_workflow!r} "
+            "(expected .github/workflows/<name>.yml or .yaml)"
+        )
+
+    wf_file = urllib.parse.quote(Path(ci_workflow).name, safe="")
+    direct_data = _gh_api_json(
+        gh_runner,
+        f"repos/{repo}/actions/workflows/{wf_file}/runs?head_sha={commit}&per_page=100",
+        ["--paginate", "--slurp"],
+    )
+    direct_runs = [
+        run
+        for run in _flatten_workflow_runs(direct_data)
+        if run.get("path") == ci_workflow
+        and run.get("head_sha") == commit
+        and run.get("event") in {"push", "pull_request", "merge_group", "workflow_dispatch"}
+    ]
+    latest_direct = _latest_run(direct_runs)
+    if latest_direct is not None:
+        status = latest_direct.get("status")
+        conclusion = latest_direct.get("conclusion")
+        if status == "completed" and conclusion == "success":
+            return (
+                f"CI workflow {ci_workflow} passed on commit {commit[:12]} "
+                f"(run {latest_direct.get('id')}, event={latest_direct.get('event')})"
+            )
+        if status == "completed" and conclusion in FAILED_CI_CONCLUSIONS:
+            raise PreflightError(
+                f"CI workflow {ci_workflow!r} failed on commit {commit[:12]} "
+                f"(run {latest_direct.get('id')}, conclusion={conclusion!r}); "
+                "fix CI or dispatch Release with run-ci=true"
+            )
+
+    pulls_data = _gh_api_json(
+        gh_runner,
+        f"repos/{repo}/commits/{commit}/pulls?per_page=100",
+        ["--paginate", "--slurp"],
+    )
+    repo_lower = repo.lower()
+    merged_prs = [
+        pr
+        for pr in _flatten_pulls(pulls_data)
+        if pr.get("merged_at")
+        and pr.get("merge_commit_sha") == commit
+        and isinstance(pr.get("base", {}).get("repo", {}).get("full_name"), str)
+        and pr["base"]["repo"]["full_name"].lower() == repo_lower
+        and isinstance(pr.get("head", {}).get("sha"), str)
+        and COMMIT_SHA_RE.match(pr["head"]["sha"])
+    ]
+    merged_prs.sort(key=lambda pr: str(pr.get("merged_at") or ""), reverse=True)
+
+    if not merged_prs:
+        detail = (
+            f"latest run {latest_direct.get('id')} is "
+            f"status={latest_direct.get('status')!r} conclusion={latest_direct.get('conclusion')!r}"
+            if latest_direct is not None
+            else "no completed CI run found"
+        )
+        raise PreflightError(
+            f"CI workflow {ci_workflow!r} has not passed on commit {commit[:12]} ({detail}) "
+            "and no merged PR was found for this commit; "
+            "wait for CI to pass or dispatch Release with run-ci=true"
+        )
+
+    reasons: list[str] = []
+    for pr in merged_prs:
+        pr_num = pr.get("number")
+        pr_head = pr["head"]["sha"]
+        pr_runs_data = _gh_api_json(
+            gh_runner,
+            f"repos/{repo}/actions/runs?head_sha={pr_head}&per_page=100",
+            ["--paginate", "--slurp"],
+        )
+        pr_runs = [
+            run
+            for run in _flatten_workflow_runs(pr_runs_data)
+            if run.get("head_sha") == pr_head
+            and run.get("event") in {"pull_request", "merge_group"}
+        ]
+        by_path: dict[str, list[dict[str, Any]]] = {}
+        for run in pr_runs:
+            path = run.get("path")
+            if isinstance(path, str) and path:
+                by_path.setdefault(path, []).append(run)
+
+        latest_by_path = {
+            path: latest
+            for path, group in by_path.items()
+            if (latest := _latest_run(group)) is not None
+        }
+        ci_run = latest_by_path.get(ci_workflow)
+        if ci_run is None:
+            reasons.append(f"PR #{pr_num} ({pr_head[:12]}) has no {ci_workflow} pull_request run")
+            continue
+        if ci_run.get("status") != "completed" or ci_run.get("conclusion") != "success":
+            reasons.append(
+                f"PR #{pr_num} ({pr_head[:12]}) {ci_workflow} run {ci_run.get('id')} "
+                f"is status={ci_run.get('status')!r} conclusion={ci_run.get('conclusion')!r}"
+            )
+            continue
+
+        other_failures = [
+            (path, run)
+            for path, run in sorted(latest_by_path.items())
+            if path != ci_workflow
+            and not (
+                run.get("status") == "completed" and run.get("conclusion") in OK_PR_CONCLUSIONS
+            )
+        ]
+        if other_failures:
+            bad_path, bad_run = other_failures[0]
+            reasons.append(
+                f"PR #{pr_num} ({pr_head[:12]}) workflow {bad_path!r} run {bad_run.get('id')} "
+                f"is status={bad_run.get('status')!r} conclusion={bad_run.get('conclusion')!r}"
+            )
+            continue
+
+        return (
+            f"PR #{pr_num} ({pr_head[:12]}) passed {ci_workflow} "
+            f"(run {ci_run.get('id')}) for commit {commit[:12]}"
+        )
+
+    raise PreflightError(
+        f"Release gated on CI status for commit {commit[:12]}: {'; '.join(reasons)}; "
+        "wait for CI to pass or dispatch Release with run-ci=true"
+    )
+
+
 def _should_skip_ci(ver: str, *, arch_only: bool, prerelease: bool) -> bool:
     if arch_only:
         return True
     if prerelease:
         return False
-    parts = [int(part) for part in ver.split(".")]
-    return any(part > 0 for part in parts[1:])
+    return any(part.strip("0") for part in ver.split(".")[1:])
 
 
 def parse_tag(tag: str) -> ParsedTag:
@@ -554,6 +769,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Force skip-ci=false even on minor, patch, or Arch-only rebuild tags.",
     )
     parser.add_argument(
+        "--require-ci-passed",
+        default=os.environ.get("INPUT_REQUIRE_CI_PASSED", "false"),
+        help="Gate release on passed CI on the commit or its merged PR (auto, true, or false).",
+    )
+    parser.add_argument(
+        "--ci-workflow",
+        default=os.environ.get("INPUT_CI_WORKFLOW", ".github/workflows/ci.yml")
+        or ".github/workflows/ci.yml",
+        help="Repo-relative workflow path required by --require-ci-passed.",
+    )
+    parser.add_argument(
+        "--repo",
+        default=os.environ.get("GITHUB_REPOSITORY", ""),
+        help="GitHub owner/name repository slug for --require-ci-passed.",
+    )
+    parser.add_argument(
         "--check-sync",
         action="store_true",
         default=os.environ.get("INPUT_CHECK_SYNC", ""),
@@ -572,11 +803,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_preflight(args: argparse.Namespace) -> dict[str, str]:
+def run_preflight(
+    args: argparse.Namespace,
+    *,
+    gh_runner: GhRunner = default_gh_runner,
+) -> dict[str, str]:
     repo_root = Path(args.repo_root).resolve()
     require_notes = parse_bool(args.require_notes, default=False)
     allow_pkgrel_override = parse_bool(args.allow_pkgrel_override, default=False)
     force_ci = parse_bool(args.force_ci, default=False)
+    require_ci_mode = parse_require_ci_mode(args.require_ci_passed)
     check_sync = parse_bool(args.check_sync, default=False)
 
     parsed_sources: list[tuple[ParsedVersion, bool]] = []
@@ -626,6 +862,15 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
     notes_file = resolve_notes_file(args.notes_dir.strip(), parsed_tag.tag, require_notes, repo_root)
 
     skip_ci = False if force_ci else parsed_tag.skip_ci
+
+    if require_ci_mode == "true" or (require_ci_mode == "auto" and skip_ci):
+        ci_msg = verify_ci_passed(
+            args.repo.strip(),
+            commit,
+            args.ci_workflow.strip() or ".github/workflows/ci.yml",
+            gh_runner=gh_runner,
+        )
+        print(f"preflight: {ci_msg}")
 
     outputs = {
         "tag": parsed_tag.tag,

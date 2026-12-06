@@ -113,6 +113,11 @@ on:
         type: boolean
         required: false
         default: false
+      nocheck:
+        description: Skip PKGBUILD check() and checkdepends installation by passing --nocheck to makepkg.
+        type: boolean
+        required: false
+        default: false
       check-script:
         description: Optional check script executed as unprivileged tester from /tmp (pass 'none' to skip).
         type: string
@@ -301,6 +306,7 @@ jobs:
           FREE_DISK_SPACE: ${{ inputs.free-disk-space }}
           IMAGE: ${{ inputs.image }}
           ALLOW_DEBUG: ${{ inputs.allow-debug }}
+          NOCHECK: ${{ inputs.nocheck }}
         run: |
           set -euo pipefail
           rm -rf -- "$OUTPUT_DIR"

@@ -42,6 +42,10 @@ jobs:
     name: E2E Arch Preflight and Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     needs:
       - lint-and-test
     steps:
@@ -111,6 +115,36 @@ jobs:
           set -euo pipefail
           [[ "$OUT_SKIP_CI" == "false" ]]
 
+      - name: Verify live PR/commit CI gate with GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, "scripts")
+          import preflight
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          merged_sha = "b0e216e847ffbee3e994bab7638e86550e9c9b41"
+
+          # 1. Exercise direct-commit CI lookup with real GITHUB_TOKEN.
+          msg = preflight.verify_ci_passed(repo, merged_sha, ".github/workflows/ci.yml")
+          print("Live direct CI gate OK:", msg)
+
+          # 2. Exercise merged-PR lookup + pull_request runs lookup with real GITHUB_TOKEN.
+          def skip_direct(args):
+              if "/actions/workflows/" in args[1]:
+                  return json.dumps([{"workflow_runs": []}])
+              return preflight.default_gh_runner(args)
+
+          pr_msg = preflight.verify_ci_passed(
+              repo, merged_sha, ".github/workflows/ci.yml", gh_runner=skip_direct
+          )
+          print("Live merged-PR CI gate OK:", pr_msg)
+          assert "PR #3" in pr_msg
+          PY
+
       - name: Build fixture Arch package (archive mode)
         uses: ./actions/arch-build
         with:
@@ -119,15 +153,17 @@ jobs:
           pkgver: ${{ steps.preflight.outputs.pkgver }}
           pkgrel: ${{ steps.preflight.outputs.pkgrel }}
 
-      - name: Build fixture Arch package (prepare mode with pkgver and pkgrel stamping)
+      - name: Build fixture Arch package (prepare mode with pkgver/pkgrel stamping and nocheck)
         uses: ./actions/arch-build
         with:
           source-mode: prepare
           output-dir: ${{ runner.temp }}/dist-prepare
           pkgver: 0.2.0
           pkgrel: 2
+          nocheck: 'true'
           prepare-cmd: |
             cp /repo/tests/fixtures/hello-pkg/PKGBUILD /build/PKGBUILD
+            printf '\ncheck() {\n  echo "check() must be skipped when nocheck=true" >&2\n  return 1\n}\n' >> /build/PKGBUILD
             tar -cf /build/source.tar --transform='s|^|source/|' -C /repo \
               .source-revision tests/fixtures/hello-pkg/hello.sh tests/fixtures/hello-pkg/LICENSE
             sha="$(sha256sum /build/source.tar | awk '{print $1}')"

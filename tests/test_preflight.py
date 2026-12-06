@@ -678,5 +678,332 @@ class TestPreflightWorkflow(unittest.TestCase):
                 self.assertEqual(preflight.main(["--repo-root", str(root)]), 1)
 
 
+# Bugs caught: 0, False positives: 0
+class TestPriorCIGate(unittest.TestCase):
+    COMMIT = "a" * 40
+    PR_HEAD = "b" * 40
+    REPO = "brpjerry/demo"
+
+    def _make_runner(self, responses: dict[str, object]):
+        calls: list[list[str]] = []
+
+        def runner(args: list[str]) -> str:
+            calls.append(args)
+            endpoint = args[1]
+            for prefix, payload in responses.items():
+                if endpoint.startswith(prefix):
+                    import json
+
+                    return json.dumps(payload)
+            raise AssertionError(f"Unexpected gh api call: {args}")
+
+        return runner, calls
+
+    # Bugs caught: 0, False positives: 0
+    def test_direct_commit_pass_and_ignores_workflow_call(self) -> None:
+        # A completed workflow_call run (e.g. prior skip-ci release) must NOT count as full CI.
+        runner_wc, _ = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 10,
+                                "run_number": 5,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.COMMIT,
+                                "event": "workflow_call",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    }
+                ],
+                f"repos/{self.REPO}/commits/{self.COMMIT}/pulls": [[]],
+            }
+        )
+        with self.assertRaises(preflight.PreflightError):
+            preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner_wc)
+
+        # A completed push run directly on the commit passes without querying pulls.
+        runner_ok, calls = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 11,
+                                "run_number": 6,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.COMMIT,
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "success",
+                            }
+                        ]
+                    }
+                ]
+            }
+        )
+        msg = preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner_ok)
+        self.assertIn("passed on commit", msg)
+        self.assertEqual(len(calls), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_direct_commit_failure_does_not_fallback_to_merged_pr(self) -> None:
+        runner, calls = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 20,
+                                "run_number": 7,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.COMMIT,
+                                "event": "push",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            }
+                        ]
+                    }
+                ]
+            }
+        )
+        with self.assertRaisesRegex(preflight.PreflightError, "failed on commit"):
+            preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner)
+        self.assertEqual(len(calls), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_in_progress_main_ci_falls_back_to_passed_merged_pr(self) -> None:
+        runner, _ = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 30,
+                                "run_number": 8,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.COMMIT,
+                                "event": "push",
+                                "status": "in_progress",
+                                "conclusion": None,
+                            }
+                        ]
+                    }
+                ],
+                f"repos/{self.REPO}/commits/{self.COMMIT}/pulls": [
+                    [
+                        {
+                            "number": 42,
+                            "merged_at": "2026-12-06T20:00:00Z",
+                            "merge_commit_sha": self.COMMIT,
+                            "base": {"repo": {"full_name": "BRPJERRY/demo"}},
+                            "head": {"sha": self.PR_HEAD},
+                        }
+                    ]
+                ],
+                f"repos/{self.REPO}/actions/runs?head_sha={self.PR_HEAD}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 28,
+                                "run_number": 6,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.PR_HEAD,
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            },
+                            {
+                                "id": 29,
+                                "run_number": 7,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.PR_HEAD,
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "id": 31,
+                                "run_number": 4,
+                                "path": ".github/workflows/desktop.yml",
+                                "head_sha": self.PR_HEAD,
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                        ]
+                    }
+                ],
+            }
+        )
+        msg = preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner)
+        self.assertIn("PR #42", msg)
+
+    # Bugs caught: 0, False positives: 0
+    def test_merged_pr_rejects_failed_secondary_workflow_and_unmerged_pr(self) -> None:
+        # Secondary PR workflow (e.g. desktop.yml) failed -> must block release.
+        runner_bad_secondary, _ = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {"workflow_runs": []}
+                ],
+                f"repos/{self.REPO}/commits/{self.COMMIT}/pulls": [
+                    [
+                        {
+                            "number": 43,
+                            "merged_at": "2026-12-06T20:00:00Z",
+                            "merge_commit_sha": self.COMMIT,
+                            "base": {"repo": {"full_name": self.REPO}},
+                            "head": {"sha": self.PR_HEAD},
+                        }
+                    ]
+                ],
+                f"repos/{self.REPO}/actions/runs?head_sha={self.PR_HEAD}": [
+                    {
+                        "workflow_runs": [
+                            {
+                                "id": 40,
+                                "run_number": 1,
+                                "path": ".github/workflows/ci.yml",
+                                "head_sha": self.PR_HEAD,
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "success",
+                            },
+                            {
+                                "id": 41,
+                                "run_number": 1,
+                                "path": ".github/workflows/desktop.yml",
+                                "head_sha": self.PR_HEAD,
+                                "event": "pull_request",
+                                "status": "completed",
+                                "conclusion": "failure",
+                            },
+                        ]
+                    }
+                ],
+            }
+        )
+        with self.assertRaisesRegex(preflight.PreflightError, "desktop.yml"):
+            preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner_bad_secondary)
+
+        # Unmerged PR or mismatched merge_commit_sha -> ignored and rejected.
+        runner_unmerged, _ = self._make_runner(
+            {
+                f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={self.COMMIT}": [
+                    {"workflow_runs": []}
+                ],
+                f"repos/{self.REPO}/commits/{self.COMMIT}/pulls": [
+                    [
+                        {
+                            "number": 44,
+                            "merged_at": None,
+                            "merge_commit_sha": self.COMMIT,
+                            "base": {"repo": {"full_name": self.REPO}},
+                            "head": {"sha": self.PR_HEAD},
+                        },
+                        {
+                            "number": 45,
+                            "merged_at": "2026-12-06T20:00:00Z",
+                            "merge_commit_sha": "c" * 40,
+                            "base": {"repo": {"full_name": self.REPO}},
+                            "head": {"sha": self.PR_HEAD},
+                        },
+                    ]
+                ],
+            }
+        )
+        with self.assertRaisesRegex(preflight.PreflightError, "no merged PR"):
+            preflight.verify_ci_passed(self.REPO, self.COMMIT, gh_runner=runner_unmerged)
+
+    # Bugs caught: 0, False positives: 0
+    def test_require_ci_passed_auto_mode_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commit = _init_git_repo(root)
+            (root / "VERSION").write_text("0.14.1\n", encoding="utf-8")
+
+            # auto + force-ci=true -> skip_ci=False -> does NOT call gh at all.
+            def fail_if_called(args: list[str]) -> str:
+                raise AssertionError(f"Should not call gh when skip_ci is False: {args}")
+
+            parser = preflight.build_arg_parser()
+            args_forced = parser.parse_args(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--tag",
+                    "v0.14.1",
+                    "--manifest-path",
+                    "VERSION",
+                    "--force-ci",
+                    "true",
+                    "--require-ci-passed",
+                    "auto",
+                    "--repo",
+                    self.REPO,
+                ]
+            )
+            out = preflight.run_preflight(args_forced, gh_runner=fail_if_called)
+            self.assertEqual(out["skip-ci"], "false")
+
+            # auto + minor tag without force-ci -> skip_ci=True -> enforces CI gate.
+            runner_ok, calls = self._make_runner(
+                {
+                    f"repos/{self.REPO}/actions/workflows/ci.yml/runs?head_sha={commit}": [
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 99,
+                                    "run_number": 1,
+                                    "path": ".github/workflows/ci.yml",
+                                    "head_sha": commit,
+                                    "event": "push",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                }
+                            ]
+                        }
+                    ]
+                }
+            )
+            args_auto = parser.parse_args(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--tag",
+                    "v0.14.1",
+                    "--manifest-path",
+                    "VERSION",
+                    "--require-ci-passed",
+                    "auto",
+                    "--repo",
+                    self.REPO,
+                ]
+            )
+            out2 = preflight.run_preflight(args_auto, gh_runner=runner_ok)
+            self.assertEqual(out2["skip-ci"], "true")
+            self.assertEqual(len(calls), 1)
+
+            # Invalid require-ci-passed value rejected.
+            args_bad = parser.parse_args(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--tag",
+                    "v0.14.1",
+                    "--manifest-path",
+                    "VERSION",
+                    "--require-ci-passed",
+                    "sometimes",
+                ]
+            )
+            with self.assertRaises(preflight.PreflightError):
+                preflight.run_preflight(args_bad, gh_runner=fail_if_called)
+
+
 if __name__ == "__main__":
     unittest.main()

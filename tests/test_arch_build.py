@@ -570,6 +570,28 @@ class TestArchBuildSnapshot(unittest.TestCase):
             # git-local mode keeps sha256sums=('SKIP').
             self.assertIn("sha256sums=('SKIP')", (stage / "PKGBUILD").read_text(encoding="utf-8"))
 
+    # Bugs caught: 0, False positives: 0
+    def test_nocheck_boolean_validation(self) -> None:
+        pkgbuild = (
+            "pkgname=demo\n"
+            "pkgver=1.0.0\n"
+            "pkgrel=1\n"
+            "source=('source.tar')\n"
+            "sha256sums=('SKIP')\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            _create_fixture_git_repo(repo, pkgbuild)
+
+            ok = _run_arch_build(repo, root / "stage-true", {"NOCHECK": "true"})
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+
+            bad = _run_arch_build(repo, root / "stage-bad", {"NOCHECK": "maybe"})
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("NOCHECK must be 'true' or 'false'", bad.stderr)
+
 
 # Bugs caught: 0, False positives: 0
 class TestNamcapIgnoreFilter(unittest.TestCase):

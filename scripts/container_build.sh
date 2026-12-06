@@ -6,6 +6,17 @@ fail() {
   exit 1
 }
 
+NOCHECK="${NOCHECK:-false}"
+case "$NOCHECK" in
+  true|false) ;;
+  *) fail "NOCHECK must be 'true' or 'false' (got '${NOCHECK}')" ;;
+esac
+
+makepkg_extra_args=()
+if [[ "$NOCHECK" == "true" ]]; then
+  makepkg_extra_args+=(--nocheck)
+fi
+
 base_pkgs=(base-devel git)
 if [[ -n "${PREPARE_CMD:-}" ]]; then
   base_pkgs+=(python)
@@ -144,11 +155,17 @@ if [[ "${#aur_dep_set[@]}" -gt 0 ]]; then
     trimmed="${line#"${line%%[![:space:]]*}"}"
     val=""
     case "$trimmed" in
-      "depends = "*|"makedepends = "*|"checkdepends = "*)
+      "depends = "*|"makedepends = "*)
         val="${trimmed#*= }"
         ;;
-      "depends_${arch_name} = "*|"makedepends_${arch_name} = "*|"checkdepends_${arch_name} = "*)
+      "checkdepends = "*)
+        [[ "$NOCHECK" == "true" ]] || val="${trimmed#*= }"
+        ;;
+      "depends_${arch_name} = "*|"makedepends_${arch_name} = "*)
         val="${trimmed#*= }"
+        ;;
+      "checkdepends_${arch_name} = "*)
+        [[ "$NOCHECK" == "true" ]] || val="${trimmed#*= }"
         ;;
     esac
     [[ -n "$val" ]] || continue
@@ -166,11 +183,13 @@ if [[ "${#aur_dep_set[@]}" -gt 0 ]]; then
     pacman -S --noconfirm --needed --asdeps "${install_deps[@]}"
   fi
 
-  echo "container-build: running makepkg --noconfirm --nodeps"
-  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && makepkg --noconfirm --nodeps'
+  makepkg_cmd=(makepkg --noconfirm --nodeps "${makepkg_extra_args[@]}")
+  echo "container-build: running ${makepkg_cmd[*]}"
+  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && exec "$@"' _ "${makepkg_cmd[@]}"
 else
-  echo "container-build: running makepkg --syncdeps --noconfirm"
-  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && makepkg --syncdeps --noconfirm'
+  makepkg_cmd=(makepkg --syncdeps --noconfirm "${makepkg_extra_args[@]}")
+  echo "container-build: running ${makepkg_cmd[*]}"
+  runuser -u builder -- env "${makepkg_env_args[@]}" bash -euo pipefail -c 'cd /build && exec "$@"' _ "${makepkg_cmd[@]}"
 fi
 
 shopt -s nullglob
