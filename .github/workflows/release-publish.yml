@@ -1,0 +1,130 @@
+name: Reusable Release Publish
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag name (must already exist on GitHub and resolve to commit).
+        type: string
+        required: true
+      commit:
+        description: Full 40-character commit SHA that the tag must resolve to.
+        type: string
+        required: true
+      title:
+        description: Release title.
+        type: string
+        required: true
+      artifact-pattern:
+        description: Glob pattern of workflow artifacts to download and publish.
+        type: string
+        required: false
+        default: 'release-*'
+      notes-file:
+        description: Optional path to markdown release notes file in the tagged commit.
+        type: string
+        required: false
+        default: ''
+      prerelease:
+        description: Mark the release as a prerelease.
+        type: boolean
+        required: false
+        default: false
+      draft-only:
+        description: Leave the release as a verified draft without publishing.
+        type: boolean
+        required: false
+        default: false
+      generate-notes:
+        description: Automatically generate release notes when notes-file is empty.
+        type: boolean
+        required: false
+        default: true
+      mark-latest:
+        description: Allow GitHub to mark this release as Latest (set false for Arch-only rebuilds).
+        type: boolean
+        required: false
+        default: true
+      allow-debug:
+        description: Allow uploading *-debug-*.pkg.tar.zst packages.
+        type: boolean
+        required: false
+        default: false
+      timeout-minutes:
+        description: Timeout in minutes for the publish job.
+        type: number
+        required: false
+        default: 15
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-${{ inputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout release commit for notes
+        if: ${{ inputs.notes-file != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Fetch workflows toolkit
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "Invalid job.workflow_repository: ${WORKFLOW_REPO}" >&2
+            exit 1
+          }
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Invalid job.workflow_sha: ${WORKFLOW_SHA}" >&2
+            exit 1
+          }
+          tools_dir="${RUNNER_TEMP}/brpjerry-workflows"
+          rm -rf -- "$tools_dir"
+          mkdir -p "$tools_dir"
+          git -C "$tools_dir" init -q
+          git -C "$tools_dir" fetch --depth 1 "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$tools_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$tools_dir" rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+
+      - name: Prepare clean release assets directory
+        run: |
+          rm -rf -- "${RUNNER_TEMP}/release-assets"
+          mkdir -p "${RUNNER_TEMP}/release-assets"
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: false
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_FILES_DIR: ${{ runner.temp }}/release-assets
+          INPUT_NOTES_FILE: ${{ inputs.notes-file }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT_ONLY: ${{ inputs.draft-only }}
+          INPUT_GENERATE_NOTES: ${{ inputs.generate-notes }}
+          INPUT_MARK_LATEST: ${{ inputs.mark-latest }}
+          INPUT_ALLOW_DEBUG: ${{ inputs.allow-debug }}
+        run: |
+          python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/publish_release.py"

@@ -1,0 +1,155 @@
+name: Reusable Release Preflight
+
+on:
+  workflow_call:
+    inputs:
+      dispatch-tag:
+        description: Optional tag input from workflow_dispatch (empty on tag push so checkout uses github.sha).
+        type: string
+        required: false
+        default: ''
+      manifest-path:
+        description: Optional path to the primary version manifest file.
+        type: string
+        required: false
+        default: ''
+      manifest-format:
+        description: Manifest format (auto, cargo-workspace, cargo-package, pyproject, pkgbuild, cmake-mv, package-json, tauri-conf, plain).
+        type: string
+        required: false
+        default: 'auto'
+      pkgbuild-path:
+        description: Optional path to a static PKGBUILD to verify pkgver and pkgrel.
+        type: string
+        required: false
+        default: ''
+      extra-version-files:
+        description: Optional newline-separated <format>:<path> entries to verify version alignment.
+        type: string
+        required: false
+        default: ''
+      notes-dir:
+        description: Directory checked for <notes-dir>/<tag>.md release notes.
+        type: string
+        required: false
+        default: 'release-notes'
+      require-notes:
+        description: Fail if <notes-dir>/<tag>.md is missing or empty.
+        type: boolean
+        required: false
+        default: false
+      allow-pkgrel-override:
+        description: Allow PKGBUILD pkgrel=1 on Arch-only rebuild tags (vX.Y.Z-N) when arch-build stamps pkgrel.
+        type: boolean
+        required: false
+        default: false
+      reject-arch-only:
+        description: Reject Arch-only rebuild tags (vX.Y.Z-N) for repositories without Arch Linux packages.
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      tag:
+        description: Validated release tag.
+        value: ${{ jobs.preflight.outputs.tag }}
+      commit:
+        description: Full 40-character HEAD commit SHA.
+        value: ${{ jobs.preflight.outputs.commit }}
+      version:
+        description: Upstream version without leading v or Arch -pkgrel suffix.
+        value: ${{ jobs.preflight.outputs.version }}
+      pkgver:
+        description: Pacman-safe pkgver derived from the release tag.
+        value: ${{ jobs.preflight.outputs.pkgver }}
+      pkgrel:
+        description: Arch Linux pkgrel derived from the release tag.
+        value: ${{ jobs.preflight.outputs.pkgrel }}
+      arch-only:
+        description: Whether the tag represents an Arch-only pkgrel rebuild (true or false).
+        value: ${{ jobs.preflight.outputs.arch-only }}
+      prerelease:
+        description: Whether the tag represents a prerelease (true or false).
+        value: ${{ jobs.preflight.outputs.prerelease }}
+      notes-file:
+        description: Path to <notes-dir>/<tag>.md if present, otherwise empty string.
+        value: ${{ jobs.preflight.outputs.notes-file }}
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.preflight.outputs.tag }}
+      commit: ${{ steps.preflight.outputs.commit }}
+      version: ${{ steps.preflight.outputs.version }}
+      pkgver: ${{ steps.preflight.outputs.pkgver }}
+      pkgrel: ${{ steps.preflight.outputs.pkgrel }}
+      arch-only: ${{ steps.preflight.outputs.arch-only }}
+      prerelease: ${{ steps.preflight.outputs.prerelease }}
+      notes-file: ${{ steps.preflight.outputs.notes-file }}
+    steps:
+      - name: Validate caller trigger
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.dispatch-tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && -z "$DISPATCH_TAG" ]]; then
+            echo "preflight: ERROR: workflow_dispatch requires a non-empty dispatch-tag input" >&2
+            exit 1
+          fi
+
+      - name: Checkout tag revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.dispatch-tag != '' && format('refs/tags/{0}', inputs.dispatch-tag) || '' }}
+          persist-credentials: false
+
+      - name: Fetch workflows toolkit
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "Invalid job.workflow_repository: ${WORKFLOW_REPO}" >&2
+            exit 1
+          }
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Invalid job.workflow_sha: ${WORKFLOW_SHA}" >&2
+            exit 1
+          }
+          tools_dir="${RUNNER_TEMP}/brpjerry-workflows"
+          rm -rf -- "$tools_dir"
+          mkdir -p "$tools_dir"
+          git -C "$tools_dir" init -q
+          git -C "$tools_dir" fetch --depth 1 "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$tools_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$tools_dir" rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+
+      - name: Validate release metadata
+        id: preflight
+        env:
+          INPUT_TAG: ${{ inputs.dispatch-tag != '' && inputs.dispatch-tag || github.ref_name }}
+          INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
+          INPUT_MANIFEST_FORMAT: ${{ inputs.manifest-format }}
+          INPUT_PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}
+          INPUT_EXTRA_VERSION_FILES: ${{ inputs.extra-version-files }}
+          INPUT_NOTES_DIR: ${{ inputs.notes-dir }}
+          INPUT_REQUIRE_NOTES: ${{ inputs.require-notes }}
+          INPUT_ALLOW_PKGREL_OVERRIDE: ${{ inputs.allow-pkgrel-override }}
+        run: |
+          python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/preflight.py"
+
+      - name: Reject Arch-only rebuild tags if unsupported
+        if: ${{ inputs.reject-arch-only && steps.preflight.outputs.arch-only == 'true' }}
+        env:
+          TAG: ${{ steps.preflight.outputs.tag }}
+        run: |
+          echo "preflight: ERROR: Arch-only rebuild tag '${TAG}' is not supported by this repository" >&2
+          exit 1

@@ -539,6 +539,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verify configured version files agree with each other without requiring a tag.",
     )
     parser.add_argument(
+        "--input-check-sync",
+        default=os.environ.get("INPUT_CHECK_SYNC", ""),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--repo-root",
         default=".",
         help="Repository root directory for relative paths and git rev-parse HEAD.",
@@ -555,6 +560,7 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
     repo_root = Path(args.repo_root).resolve()
     require_notes = parse_bool(args.require_notes, default=False)
     allow_pkgrel_override = parse_bool(args.allow_pkgrel_override, default=False)
+    check_sync = args.check_sync or parse_bool(getattr(args, "input_check_sync", ""), default=False)
 
     parsed_sources: list[tuple[ParsedVersion, bool]] = []
     if args.manifest_path.strip():
@@ -571,10 +577,18 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
         parsed = parse_manifest(extra_path, fmt)
         parsed_sources.append((parsed, parsed.resolved_format == "pkgbuild"))
 
-    if args.check_sync:
+    if check_sync:
+        if args.tag.strip():
+            raise PreflightError("Do not specify tag together with check-sync")
         synced_version = verify_versions_in_sync([pv for pv, _ in parsed_sources])
-        print(f"preflight: version sync OK ({len(parsed_sources)} file(s), version={synced_version})")
-        return {"version": synced_version}
+        synced_pkgver = _version_to_pkgver(synced_version)
+        sync_outputs = {"version": synced_version, "pkgver": synced_pkgver}
+        write_github_outputs(sync_outputs, args.github_output or None)
+        print(
+            f"preflight: version sync OK ({len(parsed_sources)} file(s), "
+            f"version={synced_version}, pkgver={synced_pkgver})"
+        )
+        return sync_outputs
 
     tag = args.tag
     if not tag:

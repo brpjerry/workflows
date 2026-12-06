@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -503,6 +504,41 @@ class TestPreflightWorkflow(unittest.TestCase):
                     "notes-file": "release-notes/v2.0.0.md",
                 },
             )
+
+    # Bugs caught: 0, False positives: 0
+    def test_env_check_sync_outputs_version_and_pkgver_and_rejects_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "VERSION").write_text("0.8.0-rc.1\n", encoding="utf-8")
+            (root / "PKGBUILD").write_text("pkgver=0.8.0rc1\npkgrel=1\n", encoding="utf-8")
+            gh_out = root / "gh_output.txt"
+
+            env = {
+                "INPUT_CHECK_SYNC": "true",
+                "INPUT_MANIFEST_PATH": "VERSION",
+                "INPUT_MANIFEST_FORMAT": "plain",
+                "INPUT_PKGBUILD_PATH": "PKGBUILD",
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            old_env = {k: os.environ.get(k) for k in env}
+            try:
+                os.environ.update(env)
+                rc = preflight.main(["--repo-root", str(root)])
+                self.assertEqual(rc, 0)
+                parsed_out = dict(
+                    line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed_out, {"version": "0.8.0-rc.1", "pkgver": "0.8.0rc1"})
+
+                os.environ["INPUT_TAG"] = "v0.8.0-rc.1"
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 1)
+            finally:
+                os.environ.pop("INPUT_TAG", None)
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

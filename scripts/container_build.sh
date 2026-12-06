@@ -55,6 +55,45 @@ fi
 
 [[ -f /build/PKGBUILD ]] || fail "/build/PKGBUILD does not exist after staging/prepare"
 
+# Stamp explicit PKGVER / PKGREL onto prepared PKGBUILDs so repo prepare scripts
+# do not need to re-implement release tag, prerelease, or rebuild pkgrel logic.
+if [[ -n "${PREPARE_CMD:-}" ]]; then
+  [[ ! -L /build/PKGBUILD ]] || fail "/build/PKGBUILD must not be a symlink"
+  if [[ -n "${PKGVER:-}" ]]; then
+    [[ "$PKGVER" =~ ^[A-Za-z0-9._+]+$ ]] || fail "Invalid PKGVER '${PKGVER}'"
+    tmp_pkgbuild="$(mktemp /tmp/PKGBUILD.pkgver.XXXXXX)"
+    awk -v val="$PKGVER" '
+      {
+        gsub(/@VERSION@/, val)
+        gsub(/@PKGVER@/, val)
+        if ($0 ~ /^pkgver=/) {
+          print "pkgver=" val
+        } else {
+          print
+        }
+      }
+    ' /build/PKGBUILD > "$tmp_pkgbuild"
+    install -o builder -g builder -m 0644 "$tmp_pkgbuild" /build/PKGBUILD
+    rm -f "$tmp_pkgbuild"
+  fi
+  if [[ -n "${PKGREL:-}" ]]; then
+    [[ "$PKGREL" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]] || fail "Invalid PKGREL '${PKGREL}'"
+    tmp_pkgbuild="$(mktemp /tmp/PKGBUILD.pkgrel.XXXXXX)"
+    awk -v val="$PKGREL" '
+      {
+        gsub(/@PKGREL@/, val)
+        if ($0 ~ /^pkgrel=/) {
+          print "pkgrel=" val
+        } else {
+          print
+        }
+      }
+    ' /build/PKGBUILD > "$tmp_pkgbuild"
+    install -o builder -g builder -m 0644 "$tmp_pkgbuild" /build/PKGBUILD
+    rm -f "$tmp_pkgbuild"
+  fi
+fi
+
 # Collect AUR dependencies from config and any prepared aur-depends file.
 declare -A aur_dep_set=()
 load_aur_dep_file() {
