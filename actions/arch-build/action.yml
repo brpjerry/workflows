@@ -62,6 +62,10 @@ inputs:
     description: Allow emitting *-debug-*.pkg.tar.zst packages (true or false).
     required: false
     default: 'false'
+  nocheck:
+    description: Skip PKGBUILD check() and checkdepends installation by passing --nocheck to makepkg (true or false).
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -84,5 +88,6 @@ runs:
         FREE_DISK_SPACE: ${{ inputs.free-disk-space }}
         IMAGE: ${{ inputs.image }}
         ALLOW_DEBUG: ${{ inputs.allow-debug }}
+        NOCHECK: ${{ inputs.nocheck }}
       run: |
         bash "$GITHUB_ACTION_PATH/../../scripts/arch_build.sh"
