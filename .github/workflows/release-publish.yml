@@ -101,7 +101,14 @@ jobs:
           [[ "$(git -C "$tools_dir" rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
 
       - name: Prepare clean release assets directory
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          if [[ "$TAG" == [[:space:]]* || "$TAG" == *[[:space:]] ]]; then
+            echo "publish-release: ERROR: release tag contains surrounding whitespace" >&2
+            exit 1
+          fi
           rm -rf -- "${RUNNER_TEMP}/release-assets"
           mkdir -p "${RUNNER_TEMP}/release-assets"
 
@@ -127,4 +134,12 @@ jobs:
           INPUT_MARK_LATEST: ${{ inputs.mark-latest }}
           INPUT_ALLOW_DEBUG: ${{ inputs.allow-debug }}
         run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_NOTES_FILE" ]]; then
+            ws="$(realpath -e -- "$GITHUB_WORKSPACE")"
+            notes="$(realpath -e -- "$INPUT_NOTES_FILE")"
+            [[ "$notes" == "${ws%/}/"* ]] || { echo "publish-release: ERROR: release notes leave the checkout" >&2; exit 1; }
+            git ls-files --error-unmatch -- ":(literal)${notes#"${ws%/}/"}" >/dev/null
+            export INPUT_NOTES_FILE="$notes"
+          fi
           python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/publish_release.py"

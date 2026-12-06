@@ -102,12 +102,12 @@ jobs:
           pkgver: ${{ steps.preflight.outputs.pkgver }}
           pkgrel: ${{ steps.preflight.outputs.pkgrel }}
 
-      - name: Build fixture Arch package (prepare mode with pkgrel stamping)
+      - name: Build fixture Arch package (prepare mode with pkgver and pkgrel stamping)
         uses: ./actions/arch-build
         with:
           source-mode: prepare
           output-dir: ${{ runner.temp }}/dist-prepare
-          pkgver: 0.1.0
+          pkgver: 0.2.0
           pkgrel: 2
           prepare-cmd: |
             cp /repo/tests/fixtures/hello-pkg/PKGBUILD /build/PKGBUILD

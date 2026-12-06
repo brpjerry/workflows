@@ -57,7 +57,7 @@ fi
 
 # Stamp explicit PKGVER / PKGREL onto prepared PKGBUILDs so repo prepare scripts
 # do not need to re-implement release tag, prerelease, or rebuild pkgrel logic.
-if [[ -n "${PREPARE_CMD:-}" ]]; then
+if [[ -n "${PREPARE_CMD:-}" && ( -n "${PKGVER:-}" || -n "${PKGREL:-}" ) ]]; then
   [[ ! -L /build/PKGBUILD ]] || fail "/build/PKGBUILD must not be a symlink"
   if [[ -n "${PKGVER:-}" ]]; then
     [[ "$PKGVER" =~ ^[A-Za-z0-9._+]+$ ]] || fail "Invalid PKGVER '${PKGVER}'"
@@ -66,11 +66,11 @@ if [[ -n "${PREPARE_CMD:-}" ]]; then
       {
         gsub(/@VERSION@/, val)
         gsub(/@PKGVER@/, val)
-        if ($0 ~ /^pkgver=/) {
-          print "pkgver=" val
-        } else {
-          print
+        if (match($0, /^pkgver=("[^"\\]*"|\047[^\047]*\047|[A-Za-z0-9._+@${}:-]*)/)) {
+          rest = substr($0, RLENGTH + 1)
+          if (rest == "" || rest ~ /^[[:blank:];&|<>]/) $0 = "pkgver=" val rest
         }
+        print
       }
     ' /build/PKGBUILD > "$tmp_pkgbuild"
     install -o builder -g builder -m 0644 "$tmp_pkgbuild" /build/PKGBUILD
@@ -82,11 +82,11 @@ if [[ -n "${PREPARE_CMD:-}" ]]; then
     awk -v val="$PKGREL" '
       {
         gsub(/@PKGREL@/, val)
-        if ($0 ~ /^pkgrel=/) {
-          print "pkgrel=" val
-        } else {
-          print
+        if (match($0, /^pkgrel=("[^"\\]*"|\047[^\047]*\047|[A-Za-z0-9._+@${}:-]*)/)) {
+          rest = substr($0, RLENGTH + 1)
+          if (rest == "" || rest ~ /^[[:blank:];&|<>]/) $0 = "pkgrel=" val rest
         }
+        print
       }
     ' /build/PKGBUILD > "$tmp_pkgbuild"
     install -o builder -g builder -m 0644 "$tmp_pkgbuild" /build/PKGBUILD

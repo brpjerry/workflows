@@ -96,10 +96,14 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.dispatch-tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          DELETED: ${{ github.event.deleted }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && -z "$DISPATCH_TAG" ]]; then
-            echo "preflight: ERROR: workflow_dispatch requires a non-empty dispatch-tag input" >&2
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            [[ -n "$DISPATCH_TAG" ]] || { echo "preflight: ERROR: workflow_dispatch requires dispatch-tag" >&2; exit 1; }
+          elif [[ "$EVENT_NAME" != "push" || "$REF_TYPE" != "tag" || "$DELETED" == "true" || -n "$DISPATCH_TAG" ]]; then
+            echo "preflight: ERROR: Expected a tag push without dispatch-tag, or a workflow_dispatch with dispatch-tag" >&2
             exit 1
           fi
 

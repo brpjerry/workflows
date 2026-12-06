@@ -50,7 +50,7 @@ outputs:
     description: Upstream version without leading v or Arch -pkgrel suffix.
     value: ${{ steps.preflight.outputs.version }}
   pkgver:
-    description: Pacman-safe pkgver derived from the release tag.
+    description: Arch pkgver from the tag or synced files. Empty when the synced version has no supported Arch spelling.
     value: ${{ steps.preflight.outputs.pkgver }}
   pkgrel:
     description: Arch Linux pkgrel derived from the release tag.

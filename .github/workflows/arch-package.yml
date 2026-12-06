@@ -9,7 +9,7 @@ on:
         required: false
         default: ''
       submodules:
-        description: Checkout submodules option ('false', 'true', or 'recursive').
+        description: Populate submodules in the host checkout ('false', 'true', or 'recursive'). Build source staging omits submodule contents.
         type: string
         required: false
         default: 'false'
@@ -174,7 +174,7 @@ on:
         required: false
         default: ''
       extra-artifact-path:
-        description: Optional path(s) to upload under extra-artifact-name.
+        description: Newline-separated paths or globs relative to the build output, paired with extra-artifact-name.
         type: string
         required: false
         default: ''
@@ -204,7 +204,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           submodules: ${{ inputs.submodules }}
-          fetch-depth: ${{ inputs.snapshot-pkgver-file != '' && 0 || inputs.fetch-depth }}
+          fetch-depth: ${{ inputs.snapshot-pkgver-file != '' && '0' || inputs.fetch-depth }}
           persist-credentials: false
 
       - name: Record checked-out commit
@@ -255,7 +255,13 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -f "$CHECK_SCRIPT" ]]; then
-            shellcheck "$CHECK_SCRIPT"
+            ws="$(realpath -e -- "$GITHUB_WORKSPACE")"
+            script="$(realpath -e -- "$CHECK_SCRIPT")"
+            if [[ "$CHECK_SCRIPT" != /* && "$script" != "${ws%/}/"* ]]; then
+              echo "Check script leaves the workspace: ${CHECK_SCRIPT}" >&2
+              exit 1
+            fi
+            shellcheck --norc -- "$script"
           fi
 
       - name: Derive CI snapshot pkgver
@@ -319,8 +325,24 @@ jobs:
         env:
           WRITE_CI_CHECKSUMS: ${{ inputs.write-ci-checksums }}
           RELEASE_MODE: ${{ inputs.release-mode }}
+          EXTRA_PATHS: ${{ inputs.extra-artifact-path }}
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          dist = Path(os.environ["RUNNER_TEMP"], "arch-dist").resolve()
+          candidates = dist.rglob("*") if os.environ["EXTRA_PATHS"].strip() else dist.glob("*.pkg.tar.zst")
+          for path in candidates:
+              if path.is_symlink():
+                  try:
+                      resolved = path.resolve(strict=True)
+                  except (OSError, RuntimeError) as exc:
+                      raise SystemExit(f"Unresolvable artifact symlink: {path}: {exc}") from None
+                  if not resolved.is_relative_to(dist):
+                      raise SystemExit(f"Artifact symlink leaves the build output: {path}")
+          PY
           stage="${RUNNER_TEMP}/arch-artifact"
           rm -rf -- "$stage"
           mkdir -p "$stage"
@@ -333,6 +355,33 @@ jobs:
             (cd "$stage" && sha256sum -- *.pkg.tar.zst > SHA256SUMS)
           fi
 
+      - name: Resolve extra artifact paths
+        id: extra
+        if: ${{ inputs.extra-artifact-name != '' || inputs.extra-artifact-path != '' }}
+        env:
+          EXTRA_NAME: ${{ inputs.extra-artifact-name }}
+          EXTRA_PATHS: ${{ inputs.extra-artifact-path }}
+        run: |
+          set -euo pipefail
+          paths=()
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            if [[ "$path" == /* || "/$path/" == */../* ]]; then
+              echo "Extra artifact paths must be relative to the build output: ${path}" >&2
+              exit 1
+            fi
+            paths+=("${RUNNER_TEMP}/arch-dist/${path}")
+          done <<< "$EXTRA_PATHS"
+          if [[ -z "$EXTRA_NAME" || ${#paths[@]} -eq 0 ]]; then
+            echo "Supply both extra-artifact-name and extra-artifact-path" >&2
+            exit 1
+          fi
+          {
+            echo "paths<<END_PATHS"
+            printf '%s\n' "${paths[@]}"
+            echo "END_PATHS"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Upload built package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -341,9 +390,9 @@ jobs:
           if-no-files-found: error
 
       - name: Upload extra exported artifact
-        if: ${{ inputs.extra-artifact-name != '' && inputs.extra-artifact-path != '' }}
+        if: ${{ inputs.extra-artifact-name != '' || inputs.extra-artifact-path != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.extra-artifact-name }}
-          path: ${{ runner.temp }}/arch-dist/${{ inputs.extra-artifact-path }}
+          path: ${{ steps.extra.outputs.paths }}
           if-no-files-found: error

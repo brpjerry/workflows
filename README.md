@@ -12,11 +12,11 @@ uses: brpjerry/workflows/actions/<action>@<40-char-commit-sha>
 
 ## Reusable Workflows
 
-Each reusable workflow fetches its own scripts from `job.workflow_repository` at exact `job.workflow_sha` into `${{ runner.temp }}` (keeping the caller workspace clean and needing only a single SHA pin in `uses:`).
+Each reusable workflow fetches its scripts from `job.workflow_repository` at `job.workflow_sha` into `${{ runner.temp }}`. The toolkit repository must allow anonymous HTTPS fetches. Consumers pin the toolkit once in `uses:`.
 
 - **`.github/workflows/arch-package.yml`**: Checks out the caller repo, optionally runs version-sync (`preflight.py --check-sync`), lints `check-script` with `shellcheck`, optionally derives a CI snapshot `pkgver`, runs `arch_build.sh` and `arch_check.sh`, and uploads `.pkg.tar.zst` packages (plus optional CI `SHA256SUMS` and separate extra artifacts). Emits `outputs.commit`.
 - **`.github/workflows/release-preflight.yml`**: Checks out the triggering tag commit (`github.sha` on tag push, `refs/tags/<dispatch-tag>` on `workflow_dispatch`), validates tag/manifest/PKGBUILD/notes via `preflight.py`, optionally rejects Arch-only rebuild tags (`reject-arch-only: true`), and emits `tag`, `commit`, `version`, `pkgver`, `pkgrel`, `arch-only`, `prerelease`, and `notes-file`.
-- **`.github/workflows/release-publish.yml`**: Downloads matching workflow artifacts (`pattern`, default `release-*`, `merge-multiple: false`) into `${{ runner.temp }}/release-assets`, enforces per-tag `publish-${{ inputs.tag }}` concurrency, and publishes (or leaves as verified draft) via `publish_release.py` using `github.token`.
+- **`.github/workflows/release-publish.yml`** downloads artifacts matching `artifact-pattern` (default `release-*`) into separate directories under `${{ runner.temp }}/release-assets`. It serializes publication per tag and can leave a verified draft. Grant `contents: write` to the calling job.
 
 ## Actions
 
@@ -36,7 +36,7 @@ Validates release tags, checks version alignment across project manifests and st
 
 **Inputs**
 - `tag` (default `''`): Release tag (required unless `check-sync` is `'true'`).
-- `check-sync` (default `'false'`): Verify configured version files agree without requiring a tag (outputs `version` and `pkgver`).
+- `check-sync` (default `'false'`) verifies version agreement without a tag. It outputs `version` and an Arch-compatible `pkgver`. The latter is empty when the synced version has no supported Arch spelling.
 - `manifest-path` (default `''`): Path to primary version manifest.
 - `manifest-format` (default `'auto'`): Manifest format override.
 - `pkgbuild-path` (default `''`): Path to static `PKGBUILD` (`@VERSION@` templates are skipped).
