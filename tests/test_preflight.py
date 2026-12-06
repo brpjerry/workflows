@@ -502,9 +502,95 @@ class TestPreflightWorkflow(unittest.TestCase):
                     "pkgrel": "1",
                     "arch-only": "false",
                     "prerelease": "false",
+                    "skip-ci": "false",
                     "notes-file": "release-notes/v2.0.0.md",
                 },
             )
+
+    # Bugs caught: 0, False positives: 0
+    def test_skip_ci_classification_and_force_ci_override(self) -> None:
+        # Major releases (vX.0.0) and prereleases run full CI; minor, patch, and Arch rebuilds skip CI.
+        for tag, expected_skip in (
+            ("v1.0.0", False),
+            ("v2.0.0", False),
+            ("v0.0.0", False),
+            ("v1.0", False),
+            ("v2", False),
+            ("v1.0.0-rc.1", False),
+            ("v0.3.0-rc.1", False),
+            ("v1.2.3-beta2", False),
+            ("v0.2.0-alpha", False),
+            ("v0.1.0", True),
+            ("v0.14.1", True),
+            ("v1.2.0", True),
+            ("v1.0.1", True),
+            ("v1.2.3", True),
+            ("v0.4.8.2", True),
+            ("v1.0.0-2", True),
+            ("v0.14.1-2", True),
+        ):
+            with self.subTest(tag=tag):
+                self.assertEqual(preflight.parse_tag(tag).skip_ci, expected_skip)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_git_repo(root)
+            (root / "VERSION").write_text("0.14.1\n", encoding="utf-8")
+            (root / "PKGBUILD").write_text("pkgver=0.14.1\npkgrel=1\n", encoding="utf-8")
+
+            gh_out = root / "gh_output_default.txt"
+            rc = preflight.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--tag",
+                    "v0.14.1",
+                    "--manifest-path",
+                    "VERSION",
+                    "--pkgbuild-path",
+                    "PKGBUILD",
+                    "--github-output",
+                    str(gh_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            parsed = dict(
+                line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(parsed["skip-ci"], "true")
+
+            gh_out_forced = root / "gh_output_forced.txt"
+            with patch.dict(
+                os.environ,
+                {
+                    "INPUT_TAG": "v0.14.1-2",
+                    "INPUT_MANIFEST_PATH": "VERSION",
+                    "INPUT_PKGBUILD_PATH": "PKGBUILD",
+                    "INPUT_ALLOW_PKGREL_OVERRIDE": "true",
+                    "INPUT_FORCE_CI": "true",
+                    "GITHUB_OUTPUT": str(gh_out_forced),
+                },
+                clear=True,
+            ):
+                rc = preflight.main(["--repo-root", str(root)])
+                self.assertEqual(rc, 0)
+            parsed_forced = dict(
+                line.split("=", 1)
+                for line in gh_out_forced.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(parsed_forced["arch-only"], "true")
+            self.assertEqual(parsed_forced["skip-ci"], "false")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "INPUT_TAG": "v0.14.1",
+                    "INPUT_MANIFEST_PATH": "VERSION",
+                    "INPUT_FORCE_CI": "maybe",
+                },
+                clear=True,
+            ):
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 1)
 
     # Bugs caught: 0, False positives: 0
     def test_env_check_sync_outputs_version_and_pkgver_and_rejects_tag(self) -> None:

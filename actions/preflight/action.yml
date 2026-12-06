@@ -38,6 +38,10 @@ inputs:
     description: Allow PKGBUILD pkgrel=1 on Arch-only rebuild tags (vX.Y.Z-N) when arch-build stamps pkgrel.
     required: false
     default: 'false'
+  force-ci:
+    description: Force skip-ci=false even on minor, patch, or Arch-only rebuild tags (true or false).
+    required: false
+    default: 'false'
 
 outputs:
   tag:
@@ -61,6 +65,9 @@ outputs:
   prerelease:
     description: Whether the tag represents a prerelease (true or false).
     value: ${{ steps.preflight.outputs.prerelease }}
+  skip-ci:
+    description: Whether non-packaging CI jobs should be skipped (true for minor/patch releases and Arch rebuilds unless force-ci is true; false for major releases and prereleases).
+    value: ${{ steps.preflight.outputs.skip-ci }}
   notes-file:
     description: Path to <notes-dir>/<tag>.md if present, otherwise empty string.
     value: ${{ steps.preflight.outputs.notes-file }}
@@ -81,5 +88,6 @@ runs:
         INPUT_NOTES_DIR: ${{ inputs.notes-dir }}
         INPUT_REQUIRE_NOTES: ${{ inputs.require-notes }}
         INPUT_ALLOW_PKGREL_OVERRIDE: ${{ inputs.allow-pkgrel-override }}
+        INPUT_FORCE_CI: ${{ inputs.force-ci }}
       run: |
         python3 "$GITHUB_ACTION_PATH/../../scripts/preflight.py"
