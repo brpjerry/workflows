@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -503,6 +505,91 @@ class TestPreflightWorkflow(unittest.TestCase):
                     "notes-file": "release-notes/v2.0.0.md",
                 },
             )
+
+    # Bugs caught: 0, False positives: 0
+    def test_env_check_sync_outputs_version_and_pkgver_and_rejects_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "VERSION").write_text("0.8.0-rc.1\n", encoding="utf-8")
+            (root / "PKGBUILD").write_text("pkgver=0.8.0rc1\npkgrel=1\n", encoding="utf-8")
+            gh_out = root / "gh_output.txt"
+
+            env = {
+                "INPUT_CHECK_SYNC": "true",
+                "INPUT_MANIFEST_PATH": "VERSION",
+                "INPUT_MANIFEST_FORMAT": "plain",
+                "INPUT_PKGBUILD_PATH": "PKGBUILD",
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                rc = preflight.main(["--repo-root", str(root)])
+                self.assertEqual(rc, 0)
+                parsed_out = dict(
+                    line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed_out, {"version": "0.8.0-rc.1", "pkgver": "0.8.0rc1"})
+
+                os.environ["INPUT_TAG"] = "v0.8.0-rc.1"
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 1)
+
+            # PEP 440 short pyproject + concrete PKGBUILD preserves the validated PKGBUILD pkgver.
+            (root / "pyproject.toml").write_text('[project]\nversion = "1.2.3a1"\n', encoding="utf-8")
+            (root / "PKGBUILD").write_text("pkgver=1.2.3alpha1\npkgrel=1\n", encoding="utf-8")
+            gh_out2 = root / "gh_output2.txt"
+            with patch.dict(
+                os.environ,
+                {
+                    "INPUT_CHECK_SYNC": "true",
+                    "INPUT_MANIFEST_PATH": "pyproject.toml",
+                    "INPUT_PKGBUILD_PATH": "PKGBUILD",
+                    "GITHUB_OUTPUT": str(gh_out2),
+                },
+                clear=True,
+            ):
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 0)
+                parsed2 = dict(
+                    line.split("=", 1) for line in gh_out2.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed2, {"version": "1.2.3a1", "pkgver": "1.2.3alpha1"})
+
+            # Non-Arch version string still passes sync check, emitting empty pkgver.
+            (root / "DEVVER").write_text("1.2.3-dev.4\n", encoding="utf-8")
+            gh_out3 = root / "gh_output3.txt"
+            with patch.dict(
+                os.environ,
+                {
+                    "INPUT_CHECK_SYNC": "true",
+                    "INPUT_MANIFEST_PATH": "DEVVER",
+                    "INPUT_MANIFEST_FORMAT": "plain",
+                    "GITHUB_OUTPUT": str(gh_out3),
+                },
+                clear=True,
+            ):
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 0)
+                parsed3 = dict(
+                    line.split("=", 1) for line in gh_out3.read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(parsed3, {"version": "1.2.3-dev.4", "pkgver": ""})
+
+    # Bugs caught: 0, False positives: 0
+    def test_relative_symlink_input_escaping_repo_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "secret.txt"
+            outside.write_text("9.9.9\n", encoding="utf-8")
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            (root / "VERSION").symlink_to(outside)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "INPUT_CHECK_SYNC": "true",
+                    "INPUT_MANIFEST_PATH": "VERSION",
+                    "INPUT_MANIFEST_FORMAT": "plain",
+                },
+                clear=True,
+            ):
+                self.assertEqual(preflight.main(["--repo-root", str(root)]), 1)
 
 
 if __name__ == "__main__":

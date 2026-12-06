@@ -3,8 +3,13 @@ description: Validate release tags, version manifests, static PKGBUILDs, and rel
 
 inputs:
   tag:
-    description: Release tag (for example, v1.2.3, v1.2.3-2, or v1.2.3-rc.1).
-    required: true
+    description: Release tag (for example, v1.2.3, v1.2.3-2, or v1.2.3-rc.1). Required unless check-sync is true.
+    required: false
+    default: ''
+  check-sync:
+    description: Verify configured version files agree with each other without requiring a tag (true or false).
+    required: false
+    default: 'false'
   manifest-path:
     description: Optional path to the primary version manifest file.
     required: false
@@ -45,7 +50,7 @@ outputs:
     description: Upstream version without leading v or Arch -pkgrel suffix.
     value: ${{ steps.preflight.outputs.version }}
   pkgver:
-    description: Pacman-safe pkgver derived from the release tag.
+    description: Arch pkgver from the tag or synced files. Empty when the synced version has no supported Arch spelling.
     value: ${{ steps.preflight.outputs.pkgver }}
   pkgrel:
     description: Arch Linux pkgrel derived from the release tag.
@@ -68,6 +73,7 @@ runs:
       shell: bash
       env:
         INPUT_TAG: ${{ inputs.tag }}
+        INPUT_CHECK_SYNC: ${{ inputs.check-sync }}
         INPUT_MANIFEST_PATH: ${{ inputs.manifest-path }}
         INPUT_MANIFEST_FORMAT: ${{ inputs.manifest-format }}
         INPUT_PKGBUILD_PATH: ${{ inputs.pkgbuild-path }}

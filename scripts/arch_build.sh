@@ -173,11 +173,11 @@ stamp_pkgbuild_versions() {
       {
         gsub(/@VERSION@/, val)
         gsub(/@PKGVER@/, val)
-        if ($0 ~ /^pkgver=/) {
-          print "pkgver=" val
-        } else {
-          print
+        if (match($0, /^pkgver=("[^"\\]*"|\047[^\047]*\047|[A-Za-z0-9._+@${}:-]*)/)) {
+          rest = substr($0, RLENGTH + 1)
+          if (rest == "" || rest ~ /^[[:blank:];&|<>]/) $0 = "pkgver=" val rest
         }
+        print
       }
     ' "$pkgbuild_file" > "$tmp_file"
     mv "$tmp_file" "$pkgbuild_file"
@@ -188,11 +188,11 @@ stamp_pkgbuild_versions() {
     awk -v val="$PKGREL" '
       {
         gsub(/@PKGREL@/, val)
-        if ($0 ~ /^pkgrel=/) {
-          print "pkgrel=" val
-        } else {
-          print
+        if (match($0, /^pkgrel=("[^"\\]*"|\047[^\047]*\047|[A-Za-z0-9._+@${}:-]*)/)) {
+          rest = substr($0, RLENGTH + 1)
+          if (rest == "" || rest ~ /^[[:blank:];&|<>]/) $0 = "pkgrel=" val rest
         }
+        print
       }
     ' "$pkgbuild_file" > "$tmp_file"
     mv "$tmp_file" "$pkgbuild_file"

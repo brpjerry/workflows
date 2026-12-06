@@ -1,0 +1,398 @@
+name: Reusable Arch Linux Package Build and Check
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional git ref or commit SHA to check out (defaults to triggering commit).
+        type: string
+        required: false
+        default: ''
+      submodules:
+        description: Populate submodules in the host checkout ('false', 'true', or 'recursive'). Build source staging omits submodule contents.
+        type: string
+        required: false
+        default: 'false'
+      fetch-depth:
+        description: Git fetch depth (overridden to 0 automatically when snapshot-pkgver-file is set).
+        type: number
+        required: false
+        default: 1
+      version-sync-manifest:
+        description: Optional primary manifest path for preflight --check-sync before building.
+        type: string
+        required: false
+        default: ''
+      version-sync-format:
+        description: Optional manifest format for preflight --check-sync.
+        type: string
+        required: false
+        default: 'auto'
+      version-sync-pkgbuild:
+        description: Optional PKGBUILD path for preflight --check-sync.
+        type: string
+        required: false
+        default: ''
+      version-sync-extra:
+        description: Optional newline-separated <format>:<path> entries for preflight --check-sync.
+        type: string
+        required: false
+        default: ''
+      snapshot-pkgver-file:
+        description: Optional plain version file used to derive <ver>.r<count>.g<sha8> pkgver for non-release CI builds when pkgver is empty.
+        type: string
+        required: false
+        default: ''
+      pkgbuild-dir:
+        description: Directory containing PKGBUILD and sidecar files.
+        type: string
+        required: false
+        default: 'packaging/arch'
+      source-mode:
+        description: Source staging mode (archive, prepare, or git-local).
+        type: string
+        required: false
+        default: 'archive'
+      archive-name:
+        description: Archive filename staged in archive mode.
+        type: string
+        required: false
+        default: 'source.tar'
+      archive-prefix:
+        description: Top-level directory prefix inside the archive in archive mode.
+        type: string
+        required: false
+        default: 'source'
+      prepare-cmd:
+        description: Shell command executed inside the Arch container in prepare (or git-local) mode.
+        type: string
+        required: false
+        default: ''
+      pkgver:
+        description: Optional pkgver override and .PKGINFO verification target.
+        type: string
+        required: false
+        default: ''
+      pkgrel:
+        description: Optional pkgrel override and .PKGINFO verification target.
+        type: string
+        required: false
+        default: ''
+      tag:
+        description: Optional release tag passed as RELEASE_TAG to prepare-cmd.
+        type: string
+        required: false
+        default: ''
+      aur-depends:
+        description: Optional space- or newline-separated AUR dependencies excluded from makepkg --syncdeps.
+        type: string
+        required: false
+        default: ''
+      makepkg-env:
+        description: Optional newline-separated KEY=VALUE pairs forwarded to makepkg.
+        type: string
+        required: false
+        default: ''
+      export-paths:
+        description: Optional newline-separated container_src:host_rel_dst extra artifacts to copy out of /build.
+        type: string
+        required: false
+        default: ''
+      free-disk-space:
+        description: Remove large preinstalled host toolchains before starting the build container.
+        type: boolean
+        required: false
+        default: false
+      image:
+        description: Arch Linux container image reference.
+        type: string
+        required: false
+        default: 'docker.io/library/archlinux:base'
+      allow-debug:
+        description: Allow emitting *-debug-*.pkg.tar.zst packages.
+        type: boolean
+        required: false
+        default: false
+      check-script:
+        description: Optional check script executed as unprivileged tester from /tmp (pass 'none' to skip).
+        type: string
+        required: false
+        default: 'packaging/arch/check.sh'
+      check-files-dir:
+        description: Optional host directory mounted read-only at /repo inside the check container.
+        type: string
+        required: false
+        default: ''
+      assume-installed:
+        description: Optional newline-separated pkg=ver entries passed to pacman -U --assume-installed.
+        type: string
+        required: false
+        default: ''
+      pre-install-packages:
+        description: Optional space-separated Arch repo packages installed before pacman -U.
+        type: string
+        required: false
+        default: ''
+      namcap-ignore:
+        description: Optional path to a file of extended regexes matching ignored namcap lines.
+        type: string
+        required: false
+        default: 'packaging/arch/namcap-ignore.txt'
+      run-namcap:
+        description: Run namcap on built packages after pacman -U.
+        type: boolean
+        required: false
+        default: true
+      check-license:
+        description: Verify .PKGINFO license field is valid and non-empty.
+        type: boolean
+        required: false
+        default: true
+      check-source-revision:
+        description: Verify /usr/share/doc/<pkgname>/source-revision contains a 40-char commit SHA.
+        type: boolean
+        required: false
+        default: true
+      release-mode:
+        description: True when called from a release workflow (defaults artifact name to release-arch and skips CI checksums).
+        type: boolean
+        required: false
+        default: false
+      artifact-name:
+        description: Optional uploaded package artifact name (defaults to release-arch in release-mode, else ci-arch).
+        type: string
+        required: false
+        default: ''
+      write-ci-checksums:
+        description: Write SHA256SUMS alongside .pkg.tar.zst files for non-release CI artifacts.
+        type: boolean
+        required: false
+        default: false
+      extra-artifact-name:
+        description: Optional separate artifact name for extra exported paths outside the package artifact.
+        type: string
+        required: false
+        default: ''
+      extra-artifact-path:
+        description: Newline-separated paths or globs relative to the build output, paired with extra-artifact-name.
+        type: string
+        required: false
+        default: ''
+      timeout-minutes:
+        description: Timeout in minutes for the build and check job.
+        type: number
+        required: false
+        default: 45
+    outputs:
+      commit:
+        description: Resolved 40-character HEAD commit SHA built and checked.
+        value: ${{ jobs.arch.outputs.commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: Arch package
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: ${{ inputs.submodules }}
+          fetch-depth: ${{ inputs.snapshot-pkgver-file != '' && '0' || inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Record checked-out commit
+        id: meta
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse --verify HEAD)"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch workflows toolkit
+        env:
+          WORKFLOW_REPO: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKFLOW_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo "Invalid job.workflow_repository: ${WORKFLOW_REPO}" >&2
+            exit 1
+          }
+          [[ "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Invalid job.workflow_sha: ${WORKFLOW_SHA}" >&2
+            exit 1
+          }
+          tools_dir="${RUNNER_TEMP}/brpjerry-workflows"
+          rm -rf -- "$tools_dir"
+          mkdir -p "$tools_dir"
+          git -C "$tools_dir" init -q
+          git -C "$tools_dir" fetch --depth 1 "${SERVER_URL}/${WORKFLOW_REPO}.git" "$WORKFLOW_SHA"
+          git -C "$tools_dir" checkout -q --detach FETCH_HEAD
+          [[ "$(git -C "$tools_dir" rev-parse HEAD)" == "$WORKFLOW_SHA" ]]
+
+      - name: Check version sync
+        if: ${{ inputs.version-sync-manifest != '' || inputs.version-sync-pkgbuild != '' || inputs.version-sync-extra != '' }}
+        env:
+          INPUT_CHECK_SYNC: 'true'
+          INPUT_MANIFEST_PATH: ${{ inputs.version-sync-manifest }}
+          INPUT_MANIFEST_FORMAT: ${{ inputs.version-sync-format }}
+          INPUT_PKGBUILD_PATH: ${{ inputs.version-sync-pkgbuild }}
+          INPUT_EXTRA_VERSION_FILES: ${{ inputs.version-sync-extra }}
+        run: |
+          python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/preflight.py"
+
+      - name: Lint package check script
+        if: ${{ inputs.check-script != '' && inputs.check-script != 'none' }}
+        env:
+          CHECK_SCRIPT: ${{ inputs.check-script }}
+        run: |
+          set -euo pipefail
+          if [[ -f "$CHECK_SCRIPT" ]]; then
+            ws="$(realpath -e -- "$GITHUB_WORKSPACE")"
+            script="$(realpath -e -- "$CHECK_SCRIPT")"
+            if [[ "$CHECK_SCRIPT" != /* && "$script" != "${ws%/}/"* ]]; then
+              echo "Check script leaves the workspace: ${CHECK_SCRIPT}" >&2
+              exit 1
+            fi
+            shellcheck --norc -- "$script"
+          fi
+
+      - name: Derive CI snapshot pkgver
+        id: snapshot
+        if: ${{ inputs.snapshot-pkgver-file != '' && inputs.pkgver == '' && !inputs.release-mode }}
+        env:
+          SNAPSHOT_FILE: ${{ inputs.snapshot-pkgver-file }}
+        run: |
+          set -euo pipefail
+          snap_out="${RUNNER_TEMP}/snapshot-preflight.out"
+          rm -f -- "$snap_out"
+          python3 "${RUNNER_TEMP}/brpjerry-workflows/scripts/preflight.py" \
+            --check-sync \
+            --manifest-path "$SNAPSHOT_FILE" \
+            --manifest-format plain \
+            --github-output "$snap_out"
+          base_pkgver="$(awk -F= '$1 == "pkgver" { print $2; exit }' "$snap_out")"
+          [[ -n "$base_pkgver" ]] || { echo "Failed to derive pkgver from ${SNAPSHOT_FILE}" >&2; exit 1; }
+          count="$(git rev-list --count HEAD)"
+          short="$(git rev-parse --short=8 HEAD)"
+          printf 'pkgver=%s.r%s.g%s\n' "$base_pkgver" "$count" "$short" >> "$GITHUB_OUTPUT"
+
+      - name: Build Arch package
+        env:
+          PKGBUILD_DIR: ${{ inputs.pkgbuild-dir }}
+          OUTPUT_DIR: ${{ runner.temp }}/arch-dist
+          SOURCE_MODE: ${{ inputs.source-mode }}
+          ARCHIVE_NAME: ${{ inputs.archive-name }}
+          ARCHIVE_PREFIX: ${{ inputs.archive-prefix }}
+          PREPARE_CMD: ${{ inputs.prepare-cmd }}
+          PKGVER: ${{ inputs.pkgver || steps.snapshot.outputs.pkgver }}
+          PKGREL: ${{ inputs.pkgrel }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          AUR_DEPENDS: ${{ inputs.aur-depends }}
+          MAKEPKG_ENV: ${{ inputs.makepkg-env }}
+          EXPORT_PATHS: ${{ inputs.export-paths }}
+          FREE_DISK_SPACE: ${{ inputs.free-disk-space }}
+          IMAGE: ${{ inputs.image }}
+          ALLOW_DEBUG: ${{ inputs.allow-debug }}
+        run: |
+          set -euo pipefail
+          rm -rf -- "$OUTPUT_DIR"
+          bash "${RUNNER_TEMP}/brpjerry-workflows/scripts/arch_build.sh"
+
+      - name: Verify Arch package
+        env:
+          PACKAGES_DIR: ${{ runner.temp }}/arch-dist
+          CHECK_SCRIPT: ${{ inputs.check-script }}
+          CHECK_FILES_DIR: ${{ inputs.check-files-dir }}
+          ASSUME_INSTALLED: ${{ inputs.assume-installed }}
+          PRE_INSTALL_PACKAGES: ${{ inputs.pre-install-packages }}
+          NAMCAP_IGNORE: ${{ inputs.namcap-ignore }}
+          RUN_NAMCAP: ${{ inputs.run-namcap }}
+          CHECK_LICENSE: ${{ inputs.check-license }}
+          CHECK_SOURCE_REVISION: ${{ inputs.check-source-revision }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          bash "${RUNNER_TEMP}/brpjerry-workflows/scripts/arch_check.sh"
+
+      - name: Stage package artifact
+        env:
+          WRITE_CI_CHECKSUMS: ${{ inputs.write-ci-checksums }}
+          RELEASE_MODE: ${{ inputs.release-mode }}
+          EXTRA_PATHS: ${{ inputs.extra-artifact-path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          dist = Path(os.environ["RUNNER_TEMP"], "arch-dist").resolve()
+          candidates = dist.rglob("*") if os.environ["EXTRA_PATHS"].strip() else dist.glob("*.pkg.tar.zst")
+          for path in candidates:
+              if path.is_symlink():
+                  try:
+                      resolved = path.resolve(strict=True)
+                  except (OSError, RuntimeError) as exc:
+                      raise SystemExit(f"Unresolvable artifact symlink: {path}: {exc}") from None
+                  if not resolved.is_relative_to(dist):
+                      raise SystemExit(f"Artifact symlink leaves the build output: {path}")
+          PY
+          stage="${RUNNER_TEMP}/arch-artifact"
+          rm -rf -- "$stage"
+          mkdir -p "$stage"
+          shopt -s nullglob
+          pkgs=("${RUNNER_TEMP}/arch-dist/"*.pkg.tar.zst)
+          shopt -u nullglob
+          (( ${#pkgs[@]} > 0 )) || { echo "No .pkg.tar.zst packages found to upload" >&2; exit 1; }
+          cp -- "${pkgs[@]}" "$stage/"
+          if [[ "$WRITE_CI_CHECKSUMS" == "true" && "$RELEASE_MODE" != "true" ]]; then
+            (cd "$stage" && sha256sum -- *.pkg.tar.zst > SHA256SUMS)
+          fi
+
+      - name: Resolve extra artifact paths
+        id: extra
+        if: ${{ inputs.extra-artifact-name != '' || inputs.extra-artifact-path != '' }}
+        env:
+          EXTRA_NAME: ${{ inputs.extra-artifact-name }}
+          EXTRA_PATHS: ${{ inputs.extra-artifact-path }}
+        run: |
+          set -euo pipefail
+          paths=()
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            if [[ "$path" == /* || "/$path/" == */../* ]]; then
+              echo "Extra artifact paths must be relative to the build output: ${path}" >&2
+              exit 1
+            fi
+            paths+=("${RUNNER_TEMP}/arch-dist/${path}")
+          done <<< "$EXTRA_PATHS"
+          if [[ -z "$EXTRA_NAME" || ${#paths[@]} -eq 0 ]]; then
+            echo "Supply both extra-artifact-name and extra-artifact-path" >&2
+            exit 1
+          fi
+          {
+            echo "paths<<END_PATHS"
+            printf '%s\n' "${paths[@]}"
+            echo "END_PATHS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload built package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name || (inputs.release-mode && 'release-arch' || 'ci-arch') }}
+          path: ${{ runner.temp }}/arch-artifact/*
+          if-no-files-found: error
+
+      - name: Upload extra exported artifact
+        if: ${{ inputs.extra-artifact-name != '' || inputs.extra-artifact-path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.extra-artifact-name }}
+          path: ${{ steps.extra.outputs.paths }}
+          if-no-files-found: error

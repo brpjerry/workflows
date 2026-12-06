@@ -359,10 +359,7 @@ def parse_extra_version_files(raw: str, base_dir: Path) -> list[tuple[str, Path]
             )
         if not rel_path:
             raise PreflightError(f"Missing file path in extra-version-files line {line_no}")
-        path = Path(rel_path)
-        if not path.is_absolute():
-            path = base_dir / path
-        entries.append((fmt, path))
+        entries.append((fmt, _resolve_input_path(rel_path, base_dir)))
     return entries
 
 
@@ -416,7 +413,7 @@ def verify_version_against_tag(
         )
 
 
-def verify_versions_in_sync(parsed_versions: list[ParsedVersion]) -> str:
+def verify_versions_in_sync(parsed_versions: list[ParsedVersion]) -> tuple[str, str]:
     if not parsed_versions:
         raise PreflightError("No version files specified for --check-sync")
 
@@ -463,7 +460,7 @@ def verify_versions_in_sync(parsed_versions: list[ParsedVersion]) -> str:
                     f"expected {expected_version!r} (from {ref.path})"
                 )
 
-    return expected_version
+    return expected_version, next(iter(pkgvers), expected_pkgver)
 
 
 def get_head_commit(repo_root: Path) -> str:
@@ -483,7 +480,7 @@ def get_head_commit(repo_root: Path) -> str:
 
 def resolve_notes_file(notes_dir: str, tag: str, require_notes: bool, base_dir: Path) -> str:
     rel_notes = Path(notes_dir) / f"{tag}.md"
-    full_notes = rel_notes if rel_notes.is_absolute() else base_dir / rel_notes
+    full_notes = _resolve_input_path(str(rel_notes), base_dir)
     if full_notes.is_file():
         content = full_notes.read_text(encoding="utf-8").strip()
         if not content:
@@ -509,7 +506,12 @@ def write_github_outputs(outputs: dict[str, str], output_path: str | None) -> No
 
 def _resolve_input_path(raw_path: str, base_dir: Path) -> Path:
     path = Path(raw_path)
-    return path if path.is_absolute() else base_dir / path
+    if path.is_absolute():
+        return path
+    candidate = base_dir / path
+    if not candidate.resolve().is_relative_to(base_dir.resolve()):
+        raise PreflightError(f"Relative input leaves the repository: {raw_path}")
+    return candidate
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -536,6 +538,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-sync",
         action="store_true",
+        default=os.environ.get("INPUT_CHECK_SYNC", ""),
         help="Verify configured version files agree with each other without requiring a tag.",
     )
     parser.add_argument(
@@ -555,6 +558,7 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
     repo_root = Path(args.repo_root).resolve()
     require_notes = parse_bool(args.require_notes, default=False)
     allow_pkgrel_override = parse_bool(args.allow_pkgrel_override, default=False)
+    check_sync = parse_bool(args.check_sync, default=False)
 
     parsed_sources: list[tuple[ParsedVersion, bool]] = []
     if args.manifest_path.strip():
@@ -571,10 +575,19 @@ def run_preflight(args: argparse.Namespace) -> dict[str, str]:
         parsed = parse_manifest(extra_path, fmt)
         parsed_sources.append((parsed, parsed.resolved_format == "pkgbuild"))
 
-    if args.check_sync:
-        synced_version = verify_versions_in_sync([pv for pv, _ in parsed_sources])
-        print(f"preflight: version sync OK ({len(parsed_sources)} file(s), version={synced_version})")
-        return {"version": synced_version}
+    if check_sync:
+        if args.tag.strip():
+            raise PreflightError("Do not specify tag together with check-sync")
+        synced_version, synced_pkgver = verify_versions_in_sync([pv for pv, _ in parsed_sources])
+        if not re.fullmatch(r"[A-Za-z0-9._+]+", synced_pkgver):
+            synced_pkgver = ""
+        sync_outputs = {"version": synced_version, "pkgver": synced_pkgver}
+        write_github_outputs(sync_outputs, args.github_output or None)
+        print(
+            f"preflight: version sync OK ({len(parsed_sources)} file(s), "
+            f"version={synced_version}, pkgver={synced_pkgver})"
+        )
+        return sync_outputs
 
     tag = args.tag
     if not tag:
